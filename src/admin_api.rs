@@ -7,7 +7,7 @@ use axum::{
     Extension, Json,
 };
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::sync::Arc;
 
 use crate::columns;
@@ -379,6 +379,515 @@ pub async fn export_analyses(State(state): State<Arc<AppState>>) -> Response {
         Err(e) => return err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
     }
     csv_response("анализы", rows)
+}
+
+// ─────────────────────────────── экспорт документов и фото ───────────────────────────────
+
+#[derive(Deserialize)]
+pub struct DocumentQuery {
+    #[serde(default)]
+    student_id: Option<i64>,
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    group: String,
+}
+
+fn document_filter(dq: &DocumentQuery, sql: &mut String, args: &mut Vec<rusqlite::types::Value>) {
+    if let Some(sid) = dq.student_id {
+        sql.push_str(" AND s.student_id = ?");
+        args.push(rusqlite::types::Value::Integer(sid));
+    }
+    let q = dq.q.trim();
+    if !q.is_empty() {
+        sql.push_str(
+            " AND (st.full_name LIKE ? OR s.original_filename LIKE ? OR s.ocr_text LIKE ? OR s.fields_json LIKE ?)",
+        );
+        let like = format!("%{q}%");
+        for _ in 0..4 {
+            args.push(rusqlite::types::Value::Text(like.clone()));
+        }
+    }
+    let group = dq.group.trim();
+    if !group.is_empty() {
+        sql.push_str(" AND st.group_name = ?");
+        args.push(rusqlite::types::Value::Text(group.to_string()));
+    }
+}
+
+/// Таблица документов, распознанных из фото (отдельно от фотографий).
+pub async fn export_documents(
+    State(state): State<Arc<AppState>>,
+    Query(dq): Query<DocumentQuery>,
+) -> Response {
+    let mut sql = String::from(
+        "SELECT s.id, s.created_at, s.original_filename, s.ocr_text, s.fields_json,
+                s.student_id, st.full_name, st.group_name, s.applied, s.auto_applied,
+                s.applied_activity_id, s.status, s.error, s.last_model_id,
+                CASE WHEN s.image_path <> '' THEN 1 ELSE 0 END,
+                CASE WHEN EXISTS(SELECT 1 FROM ocr_model_results r WHERE r.scan_id = s.id AND r.used_vision = 1) THEN 1 ELSE 0 END
+         FROM ocr_scans s LEFT JOIN students st ON st.id = s.student_id WHERE 1=1",
+    );
+    let mut args: Vec<rusqlite::types::Value> = Vec::new();
+    document_filter(&dq, &mut sql, &mut args);
+    sql.push_str(" ORDER BY s.id");
+
+    let conn = state.db.conn();
+    let mut stmt = match conn.prepare(&sql) {
+        Ok(s) => s,
+        Err(e) => return err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    let mapped = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
+        let ocr_text: String = r.get(3)?;
+        let fields_raw: String = r.get(4)?;
+        let fields: Value = serde_json::from_str(&fields_raw).unwrap_or_else(|_| json!({}));
+        let text_of = |key: &str| -> String {
+            fields
+                .get(key)
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string()
+        };
+        let model_id: String = r.get(13)?;
+        let model_name = crate::models::catalog_entry(&model_id)
+            .map(|c| c.name.to_string())
+            .unwrap_or_else(|| model_id.clone());
+        let recognized = {
+            let t = text_of("recognized_text");
+            if t.is_empty() { ocr_text.clone() } else { t }
+        };
+        let applied: i64 = r.get(8)?;
+        Ok(vec![
+            r.get::<_, i64>(0)?.to_string(),
+            date_out(&r.get::<_, String>(1)?),
+            r.get::<_, String>(2)?,
+            r.get::<_, Option<String>>(6)?.unwrap_or_default(),
+            opt(r.get::<_, Option<i64>>(5)?),
+            r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+            text_of("doc_type"),
+            text_of("title"),
+            text_of("level"),
+            text_of("result"),
+            text_of("subject"),
+            text_of("date"),
+            text_of("school"),
+            text_of("group_name"),
+            recognized,
+            ocr_text,
+            model_name,
+            if r.get::<_, i64>(15)? != 0 { "да" } else { "" }.to_string(),
+            if applied != 0 { "да" } else { "нет" }.to_string(),
+            if r.get::<_, i64>(9)? != 0 { "да" } else { "нет" }.to_string(),
+            opt(r.get::<_, Option<i64>>(10)?),
+            r.get::<_, String>(11)?,
+            r.get::<_, String>(12)?,
+            if r.get::<_, i64>(14)? != 0 { "да" } else { "" }.to_string(),
+        ])
+    });
+    let mut rows = vec![header(&[
+        "№ скана",
+        "Дата",
+        "Файл",
+        "Ученик",
+        "ID ученика",
+        "Группа",
+        "Тип документа",
+        "Название",
+        "Уровень",
+        "Результат",
+        "Предмет",
+        "Дата документа",
+        "Школа",
+        "Класс из документа",
+        "Распознанный текст",
+        "OCR-текст",
+        "Модель",
+        "Vision-модель",
+        "Применён",
+        "Автоприменение",
+        "Запись портфолио",
+        "Статус",
+        "Ошибка",
+        "Есть фото",
+    ])];
+    match mapped {
+        Ok(it) => rows.extend(it.filter_map(|r| r.ok())),
+        Err(e) => return err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
+    }
+    csv_response("документы", rows)
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = if crc & 1 != 0 { 0xEDB8_8320 } else { 0 };
+            crc = (crc >> 1) ^ mask;
+        }
+    }
+    !crc
+}
+
+fn dos_datetime() -> (u16, u16) {
+    use chrono::{Datelike, Timelike};
+    let now = chrono::Local::now();
+    let time = ((now.hour() as u16) << 11) | ((now.minute() as u16) << 5) | ((now.second() as u16) / 2);
+    let year = now.year().clamp(1980, 2107) as u16;
+    let date = ((year - 1980) << 9) | ((now.month() as u16) << 5) | (now.day() as u16);
+    (time, date)
+}
+
+/// ZIP без сжатия (method=store) с CRC32 — достаточно для фотографий и не требует зависимостей.
+fn build_zip_store(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut central: Vec<u8> = Vec::new();
+    let (dos_time, dos_date) = dos_datetime();
+    for (name, data) in entries {
+        let name_bytes = name.as_bytes();
+        let crc = crc32(data);
+        let size = data.len() as u32;
+        let offset = out.len() as u32;
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0x0800u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&dos_time.to_le_bytes());
+        out.extend_from_slice(&dos_date.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        central.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&20u16.to_le_bytes());
+        central.extend_from_slice(&0x0800u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&dos_time.to_le_bytes());
+        central.extend_from_slice(&dos_date.to_le_bytes());
+        central.extend_from_slice(&crc.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&size.to_le_bytes());
+        central.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u16.to_le_bytes());
+        central.extend_from_slice(&0u32.to_le_bytes());
+        central.extend_from_slice(&offset.to_le_bytes());
+        central.extend_from_slice(name_bytes);
+    }
+    let cd_offset = out.len() as u32;
+    let cd_size = central.len() as u32;
+    out.extend_from_slice(&central);
+    let count = entries.len().min(u16::MAX as usize) as u16;
+    out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&cd_size.to_le_bytes());
+    out.extend_from_slice(&cd_offset.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn zip_file_name(scan_id: i64, original: &str, image_path: &str) -> String {
+    let mut base: String = original
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    while base.starts_with('.') {
+        base.remove(0);
+    }
+    if base.is_empty() {
+        base = "document".into();
+    }
+    if !base.contains('.') {
+        if let Some(ext) = std::path::Path::new(image_path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty())
+        {
+            base.push('.');
+            base.push_str(ext);
+        }
+    }
+    format!("{scan_id:04}-{base}")
+}
+
+/// Архив фотографий документов (ZIP), с теми же фильтрами, что и таблица документов.
+pub async fn export_ocr_images(
+    State(state): State<Arc<AppState>>,
+    Query(dq): Query<DocumentQuery>,
+) -> Response {
+    let mut sql = String::from(
+        "SELECT s.id, s.original_filename, s.image_path, s.mime
+         FROM ocr_scans s LEFT JOIN students st ON st.id = s.student_id
+         WHERE s.image_path <> ''",
+    );
+    let mut args: Vec<rusqlite::types::Value> = Vec::new();
+    document_filter(&dq, &mut sql, &mut args);
+    sql.push_str(" ORDER BY s.id");
+
+    let rows: Vec<(i64, String, String)> = {
+        let conn = state.db.conn();
+        let mut stmt = match conn.prepare(&sql) {
+            Ok(s) => s,
+            Err(e) => return err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
+        };
+        let mapped = stmt.query_map(rusqlite::params_from_iter(args.iter()), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        });
+        match mapped {
+            Ok(it) => it.filter_map(|r| r.ok()).collect(),
+            Err(e) => return err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    };
+
+    let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
+    for (id, original, image_path) in rows {
+        let path = if std::path::Path::new(&image_path).is_absolute() {
+            std::path::PathBuf::from(&image_path)
+        } else {
+            state.data_dir.join(&image_path)
+        };
+        if let Ok(bytes) = std::fs::read(&path) {
+            entries.push((zip_file_name(id, &original, &image_path), bytes));
+        }
+    }
+    let body = build_zip_store(&entries);
+    let stamp = chrono::Local::now().format("%Y%m%d-%H%M");
+    let raw = format!("фотографии-документов-{stamp}.zip");
+    let encoded: String = raw
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b == b'-' || b == b'.' {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    let disp = format!("attachment; filename*=UTF-8''{encoded}");
+    let mut resp = (StatusCode::OK, body).into_response();
+    let h = resp.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("application/zip"));
+    if let Ok(v) = HeaderValue::from_str(&disp) {
+        h.insert(header::CONTENT_DISPOSITION, v);
+    }
+    resp
+}
+
+// ─────────────────────────────── статистика использования моделей ───────────────────────────────
+
+pub async fn usage_stats(State(state): State<Arc<AppState>>) -> Response {
+    let conn = state.db.conn();
+
+    let overall = conn
+        .query_row(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN ok=1 THEN 1 ELSE 0 END),0),
+                    COALESCE(SUM(CASE WHEN ok=0 THEN 1 ELSE 0 END),0),
+                    COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0),
+                    AVG(CASE WHEN ok=1 THEN duration_ms END),
+                    AVG(CASE WHEN ok=1 AND tokens_per_sec > 0 THEN tokens_per_sec END),
+                    COALESCE(SUM(loop_detected),0), MAX(created_at)
+             FROM usage_metrics",
+            [],
+            |r| {
+                Ok(json!({
+                    "calls": r.get::<_, i64>(0)?,
+                    "ok": r.get::<_, i64>(1)?,
+                    "errors": r.get::<_, i64>(2)?,
+                    "prompt_tokens": r.get::<_, i64>(3)?,
+                    "completion_tokens": r.get::<_, i64>(4)?,
+                    "total_tokens": r.get::<_, i64>(3)? + r.get::<_, i64>(4)?,
+                    "avg_duration_ms": r.get::<_, Option<f64>>(5)?,
+                    "avg_tps": r.get::<_, Option<f64>>(6)?,
+                    "loops": r.get::<_, i64>(7)?,
+                    "last_at": r.get::<_, Option<String>>(8)?,
+                }))
+            },
+        )
+        .unwrap_or_else(|_| json!({}));
+
+    let by_model: Vec<Value> = {
+        let mut stmt = match conn.prepare(
+            "SELECT model_id, COUNT(*), COALESCE(SUM(CASE WHEN ok=1 THEN 1 ELSE 0 END),0),
+                    COALESCE(SUM(CASE WHEN ok=0 THEN 1 ELSE 0 END),0),
+                    COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0),
+                    AVG(CASE WHEN ok=1 THEN duration_ms END),
+                    AVG(CASE WHEN ok=1 AND tokens_per_sec > 0 THEN tokens_per_sec END),
+                    COALESCE(SUM(loop_detected),0), MAX(created_at)
+             FROM usage_metrics GROUP BY model_id ORDER BY COUNT(*) DESC, model_id",
+        ) {
+            Ok(s) => s,
+            Err(e) => return err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
+        };
+        let rows = stmt.query_map([], |r| {
+            let model_id: String = r.get(0)?;
+            let model_name = crate::models::catalog_entry(&model_id)
+                .map(|c| c.name.to_string())
+                .unwrap_or_else(|| model_id.clone());
+            let prompt: i64 = r.get(4)?;
+            let completion: i64 = r.get(5)?;
+            Ok(json!({
+                "model_id": model_id,
+                "model_name": model_name,
+                "calls": r.get::<_, i64>(1)?,
+                "ok": r.get::<_, i64>(2)?,
+                "errors": r.get::<_, i64>(3)?,
+                "prompt_tokens": prompt,
+                "completion_tokens": completion,
+                "total_tokens": prompt + completion,
+                "avg_duration_ms": r.get::<_, Option<f64>>(6)?,
+                "avg_tps": r.get::<_, Option<f64>>(7)?,
+                "loops": r.get::<_, i64>(8)?,
+                "last_at": r.get::<_, Option<String>>(9)?,
+            }))
+        });
+        match rows {
+            Ok(it) => it.filter_map(|x| x.ok()).collect(),
+            Err(e) => return err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    };
+
+    let by_source: Vec<Value> = {
+        let mut stmt = match conn.prepare(
+            "SELECT source, COUNT(*), COALESCE(SUM(CASE WHEN ok=1 THEN 1 ELSE 0 END),0),
+                    COALESCE(SUM(CASE WHEN ok=0 THEN 1 ELSE 0 END),0),
+                    COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0),
+                    AVG(CASE WHEN ok=1 THEN duration_ms END),
+                    AVG(CASE WHEN ok=1 AND tokens_per_sec > 0 THEN tokens_per_sec END),
+                    COALESCE(SUM(loop_detected),0), MAX(created_at)
+             FROM usage_metrics GROUP BY source ORDER BY COUNT(*) DESC, source",
+        ) {
+            Ok(s) => s,
+            Err(e) => return err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
+        };
+        let rows = stmt.query_map([], |r| {
+            let prompt: i64 = r.get(4)?;
+            let completion: i64 = r.get(5)?;
+            Ok(json!({
+                "source": r.get::<_, String>(0)?,
+                "calls": r.get::<_, i64>(1)?,
+                "ok": r.get::<_, i64>(2)?,
+                "errors": r.get::<_, i64>(3)?,
+                "prompt_tokens": prompt,
+                "completion_tokens": completion,
+                "total_tokens": prompt + completion,
+                "avg_duration_ms": r.get::<_, Option<f64>>(6)?,
+                "avg_tps": r.get::<_, Option<f64>>(7)?,
+                "loops": r.get::<_, i64>(8)?,
+                "last_at": r.get::<_, Option<String>>(9)?,
+            }))
+        });
+        match rows {
+            Ok(it) => it.filter_map(|x| x.ok()).collect(),
+            Err(e) => return err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    };
+
+    let by_pair: Vec<Value> = {
+        let mut stmt = match conn.prepare(
+            "SELECT model_id, source, COUNT(*), COALESCE(SUM(CASE WHEN ok=1 THEN 1 ELSE 0 END),0),
+                    COALESCE(SUM(CASE WHEN ok=0 THEN 1 ELSE 0 END),0),
+                    COALESCE(SUM(prompt_tokens),0), COALESCE(SUM(completion_tokens),0),
+                    AVG(CASE WHEN ok=1 THEN duration_ms END),
+                    AVG(CASE WHEN ok=1 AND tokens_per_sec > 0 THEN tokens_per_sec END),
+                    COALESCE(SUM(loop_detected),0), MAX(created_at)
+             FROM usage_metrics GROUP BY model_id, source ORDER BY COUNT(*) DESC, model_id, source",
+        ) {
+            Ok(s) => s,
+            Err(e) => return err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
+        };
+        let rows = stmt.query_map([], |r| {
+            let model_id: String = r.get(0)?;
+            let model_name = crate::models::catalog_entry(&model_id)
+                .map(|c| c.name.to_string())
+                .unwrap_or_else(|| model_id.clone());
+            let prompt: i64 = r.get(5)?;
+            let completion: i64 = r.get(6)?;
+            Ok(json!({
+                "model_id": model_id,
+                "model_name": model_name,
+                "source": r.get::<_, String>(1)?,
+                "calls": r.get::<_, i64>(2)?,
+                "ok": r.get::<_, i64>(3)?,
+                "errors": r.get::<_, i64>(4)?,
+                "prompt_tokens": prompt,
+                "completion_tokens": completion,
+                "total_tokens": prompt + completion,
+                "avg_duration_ms": r.get::<_, Option<f64>>(7)?,
+                "avg_tps": r.get::<_, Option<f64>>(8)?,
+                "loops": r.get::<_, i64>(9)?,
+                "last_at": r.get::<_, Option<String>>(10)?,
+            }))
+        });
+        match rows {
+            Ok(it) => it.filter_map(|x| x.ok()).collect(),
+            Err(e) => return err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    };
+
+    let recent: Vec<Value> = {
+        let mut stmt = match conn.prepare(
+            "SELECT id, created_at, model_id, source, prompt_tokens, completion_tokens,
+                    duration_ms, tokens_per_sec, loop_detected, ok, error
+             FROM usage_metrics ORDER BY id DESC LIMIT 100",
+        ) {
+            Ok(s) => s,
+            Err(e) => return err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
+        };
+        let rows = stmt.query_map([], |r| {
+            let model_id: String = r.get(2)?;
+            let model_name = crate::models::catalog_entry(&model_id)
+                .map(|c| c.name.to_string())
+                .unwrap_or_else(|| model_id.clone());
+            Ok(json!({
+                "id": r.get::<_, i64>(0)?,
+                "created_at": r.get::<_, String>(1)?,
+                "model_id": model_id,
+                "model_name": model_name,
+                "source": r.get::<_, String>(3)?,
+                "prompt_tokens": r.get::<_, i64>(4)?,
+                "completion_tokens": r.get::<_, i64>(5)?,
+                "duration_ms": r.get::<_, i64>(6)?,
+                "tokens_per_sec": r.get::<_, f64>(7)?,
+                "loop_detected": r.get::<_, i64>(8)? != 0,
+                "ok": r.get::<_, i64>(9)? != 0,
+                "error": r.get::<_, String>(10)?,
+            }))
+        });
+        match rows {
+            Ok(it) => it.filter_map(|x| x.ok()).collect(),
+            Err(e) => return err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    };
+
+    Json(json!({
+        "overall": overall,
+        "by_model": by_model,
+        "by_source": by_source,
+        "by_pair": by_pair,
+        "recent": recent,
+    }))
+    .into_response()
 }
 
 // ─────────────────────────────── движок llama.cpp ───────────────────────────────

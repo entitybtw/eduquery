@@ -7,14 +7,16 @@ llama.cpp running **on your own server**. Student data never leaves your machine
 
 - **Tiny image:** the llama.cpp engine and models are **downloaded automatically** on first run.
 - One container, no external services, no API keys.
-- **Document scanning:** take a photo from a phone or computer, run OCR, autofill fields, match a
-  student and add a portfolio entry.
-- **LLM comparison while scanning:** several models extract fields from the same document; results
-  and metrics are stored in the database for scan statistics.
-- **Custom table columns:** text, number, date and select fields; ready templates for a head
-  teacher, portfolio and contacts.
-- **Simple mode for head teachers** and a mobile-friendly UI: large controls, comfortable forms and
-  one switch to hide advanced sections.
+- **Document scanning:** take a photo from a phone or computer; a vision model reads the image
+  itself — layout of blocks, headings, logos, emblems, seals and signatures — detects the document
+  type and fields and adds a portfolio record. OCR via `tesseract` is only a partial hint and a
+  fallback for text models.
+- **Custom table columns:** text, number, date and select fields; column templates for portfolio
+  and contacts.
+- **Simple mode** and a mobile-friendly UI: large controls, comfortable forms and one switch to
+  hide advanced sections.
+- **Model statistics are collected automatically:** every AI call writes metrics to
+  `usage_metrics`; administrators see the summary by model, source and recent calls in Settings.
 - Journal data beyond grades: **absences with reasons, portfolio (certificates, awards, thanks),
   behaviour, school meals** — all of it goes into the AI analysis.
 - Student profile: **school, date of birth, address and family background**; family and custom
@@ -29,7 +31,7 @@ llama.cpp running **on your own server**. Student data never leaves your machine
 - Tables in and out: import CSV/JSON, export the table you are looking at.
 - Password login and fictional demo data included.
 
-Current version: **0.1.0**. Detailed documentation is in Russian in [`docs/README.md`](docs/README.md).
+Current version: **0.2.0**. Detailed documentation is in Russian in [`docs/README.md`](docs/README.md).
 
 ## Quick start
 
@@ -68,8 +70,9 @@ is stored in `./data` and survives container rebuilds and updates.
 
 The Docker image already includes `tesseract-ocr`, `tesseract-ocr-rus` and `tesseract-ocr-eng`. For
 local runs without Docker, install `tesseract` with the Russian language pack or set its path in
-`EDUQUERY_TESSERACT`. When OCR is unavailable, the UI explains it and lets you paste the document
-text manually.
+`EDUQUERY_TESSERACT`. When it is unavailable but a vision model with a projector is installed, the
+photo is still recognised by the neural network; otherwise the UI explains it and lets you paste
+the document text manually.
 
 ## How it works
 
@@ -91,37 +94,51 @@ text manually.
 | Section | What it does |
 |---|---|
 | Overview | Summary per group, activity trends |
-| Students | Table with grades, absences, portfolio, remarks, meals, school and custom columns; student card; manual records; profile |
-| Scan | Camera/gallery upload, OCR, manual text edits, field parsing, student match, add to portfolio, save school and a custom column; compare models on the same document, scan history and model statistics |
+| Students | Table with grades, absences, portfolio, remarks, meals, school and custom columns; student card with a document gallery; manual records; profile |
+| Scan | Camera/gallery upload, recognition by a vision model from the image itself (layout, logos, seals, signatures), OCR as a partial hint/fallback, document type and field detection, auto-adding to the portfolio on a confident match, manual edits, scan history, document and photo export |
 | Statistics | Charts and counters: grade distribution, grades by subject, absences by reason and month, portfolio by kind and level, praises and remarks, meals, trends, group comparison, top-10 students |
 | AI analysis | Student review, official characteristic, compare two students, group overview, free-form question |
 | Benchmarks | Compare installed models on one task: answers side by side, tokens/s, duration, loop flag, 1–5 rating, history and CSV |
 | Columns | Create and edit custom table columns (`text`, `number`, `date`, `select`), templates, position and table visibility |
 | Import | Upload one or several CSV/JSON tables; optionally replace all current data |
-| Export | Download the current students table, all activity records, analysis history or benchmarks as CSV |
+| Export | Download the current students table, all activity records, analysis history, benchmarks, the recognised documents table (CSV) and document photos (ZIP) |
 | Users | Create accounts, set permissions and AI request limits (admins only) |
-| Models | GGUF catalog, download by URL, activation, deletion, resume interrupted downloads |
-| Settings | Simple mode, theme and accent; generation parameters, system prompt and few-shot example (advanced blocks require `models` and full mode) |
+| Models | GGUF catalog (including vision models with a projector), download by URL, activation, deletion, resume interrupted downloads |
+| Settings | Simple mode, theme and accent; generation parameters, system prompt and few-shot example; model usage statistics and document recognition quality (advanced blocks require `models` and full mode) |
 
-### Scanning and model comparison
+### Document scanning
 
 - On a phone **"Take a photo"** opens the camera and **"Choose from gallery"** picks a file. On a
   computer you can choose an image or paste text manually.
-- The server stores the image in `data/uploads/ocr/`, runs `tesseract` and parses the text into
-  document type, title/event, student name, school, class/group, level, result/place, subject,
-  date and comment. It matches a student by name, group and school.
+- After choosing a photo the server stores the image in `data/uploads/ocr/`, optionally runs
+  `tesseract` and keeps the partial OCR text and heuristic fields. It matches a student by name,
+  group and school.
+- Then a model is called automatically: if the installed model has a projector (`mmproj`), the
+  photo is sent to the vision model (the active vision model is preferred by default). The model
+  analyses the image itself — layout and reading order, headings, logo/emblem, seals, stamps,
+  signatures and dates — detects the document type and issuing organisation, and returns fields
+  and the full recognised text. OCR text is not passed to the vision model so it reads the photo
+  on its own. Without a vision model the OCR text is used as a partial hint for a text model. The
+  result is stored in `ocr_model_results` and metrics go to `usage_metrics` with
+  `source="ocr_scan"`.
+- On a confident student match (`confidence ≥ 0.75`) the record is added to the portfolio together
+  with the photo (`details.image_url`). The "Add to portfolio automatically" checkbox disables
+  auto-adding; fields and the student can always be corrected manually.
 - Fields are editable; you can pick a student, save the school to their profile and optionally fill
-  one of your custom columns. **"Add to portfolio"** creates a record with `details.source = "ocr"`.
-- If `tesseract` is missing or fails, a readable message is shown and the text can be pasted and
-  parsed manually.
-- **"Compare models"** runs selected installed models sequentially on the same text using a
-  dedicated JSON field extraction prompt. Each model stores its fields, raw answer, status,
-  `parse_ok`, agreement with the current heuristic parser (`agreement`), tokens, speed, duration,
-  loop flag, manual 1–5 rating and a `used` flag. Fields from a chosen model can be applied to the
-  form before saving.
-- Every comparison call records metrics in `usage_metrics` with source `ocr_compare`. The tab shows
-  **model statistics** (calls, errors, JSON rate, speed, agreement, rating, usage) and **scan
-  history**.
+  one of your custom columns. **"Add to portfolio"** creates a record with `details.source = "ocr"`,
+  the recognised text and a link to the photo.
+- If `tesseract` is missing or fails but a vision model is installed, the scan is kept and
+  recognised from the photo. Without a vision model a readable message is shown and the text can be
+  pasted and parsed manually.
+- The **document gallery** in the student card shows photos of all scans; from there you can open a
+  scan in the scanner and download the student's documents (CSV) or photos (ZIP).
+- **Separate document export:** `documents.csv` is the table of recognised documents with fields,
+  text, model and application status; `ocr-images.zip` contains the document photos. Both exports
+  accept student filters (`q`, `group`) or a specific student (`student_id`).
+- **Model statistics** are collected automatically on every AI call. In Settings (with the `models`
+  permission) you see overall figures, breakdowns by model, source, model × source pair and recent
+  calls; a separate panel shows document recognition quality (calls, errors, JSON rate, speed,
+  agreement with the heuristic parser, ratings).
 
 ### Record types
 
@@ -141,9 +158,9 @@ how to treat absences, portfolio levels, behaviour and meals and forbids inventi
 
 - The **"Simple view"** switch is in the header and settings. For non-admin users simple mode is
   enabled by default; the choice is stored in the browser.
-- Simple mode hides Benchmarks, Models, Users, advanced settings blocks and model comparison on the
-  scan screen. Overview, Students, Scan, Statistics, AI analysis and basic settings remain. The
-  Columns button stays available with the `import` permission.
+- Simple mode hides Benchmarks, Models, Users, advanced settings blocks and `.adv-only` panels.
+  Overview, Students, Scan, Statistics, AI analysis and basic settings remain. The Columns button
+  stays available with the `import` permission.
 - On narrow screens the header and tabs wrap/scroll, tables scroll horizontally, inputs and buttons
   are larger, and modals take the full screen.
 
@@ -156,6 +173,7 @@ how to treat absences, portfolio levels, behaviour and meals and forbids inventi
 | Qwen2.5 0.5B Instruct | ~490 MB | fast option for weak hardware |
 | Llama 3.2 1B Instruct | ~810 MB | reasonable balance |
 | Qwen2.5 1.5B Instruct | ~990 MB | best small model, needs ≥ 4 GB RAM |
+| Qwen2.5-VL 3B Instruct (vision) | ~1.9 GB + ~845 MB projector | reads photos of certificates and documents, detects type and extracts fields; needs ~4 GB RAM |
 | GigaChat 3.1 Lightning (Q4_K_M) | ~6.5 GB | open Russian MoE model (10B total, 1.8B active); needs ≥ 8 GB RAM, set `EDUQUERY_MEMORY_LIMIT=10g` or more |
 | GigaChat 3 Lightning (Q6_K) | ~8.8 GB | same family, higher quality; needs ≥ 10 GB RAM, `EDUQUERY_MEMORY_LIMIT=12g` |
 
@@ -172,10 +190,10 @@ are Argon2 hashes; everyone can change their own password by clicking their name
 | Permission | Allows |
 |---|---|
 | `view` | Overview, students, cards, statistics, reading columns, scan history, benchmarks and models |
-| `analyze` | AI requests, including comparing models on a scan |
+| `analyze` | AI requests and document recognition (`/ocr/analyze`) |
 | `import` | Import, demo data, journal records, student profile, OCR scan/parse/apply/delete and rating results, editing columns |
-| `export` | Download CSV |
-| `models` | Engine, download/activate/delete models, generation parameters, start/rate/delete benchmarks |
+| `export` | Download CSV and the document photo archive |
+| `models` | Engine, download/activate/delete models, generation parameters, model usage statistics, start/rate/delete benchmarks |
 | `users` | Manage users and write settings |
 
 - Role **admin** has every permission; role **user** has the checked ones.
@@ -197,11 +215,13 @@ are Argon2 hashes; everyone can change their own password by clicking their name
 - **Export**: *Download table (CSV)* saves exactly the table on screen (current search, group
   filter and sort), including school and custom columns; *Download all records* exports every
   record in the same Russian format the importer reads, so a file can be edited in Excel and
-  uploaded back; the Analysis tab exports AI analysis history. Files are UTF-8 with BOM.
+  uploaded back. *Download documents (CSV)* and *Download photos (ZIP)* export recognised documents
+  and their photos separately. The Analysis tab exports AI analysis history. Files are UTF-8 with
+  BOM.
 - **Custom columns**: the Columns tab creates columns (`Text`, `Number`, `Date`, `Select`), configures
-  select options, default value, position and table visibility. Templates: `default` (baseline for
-  a head teacher, seeded on first run), `portfolio` (certificates, olympiads, projects,
-  volunteering), `contacts` (parent phone, class teacher, enrollment date).
+  select options, default value, position and table visibility. Templates: `default` (baseline,
+  seeded on first run), `portfolio` (certificates, olympiads, projects, volunteering), `contacts`
+  (parent phone, class teacher, enrollment date).
 
 ## Configuration (environment variables / `.env`)
 
@@ -234,7 +254,7 @@ All state lives in `./data`:
 ```
 data/
 ├── eduquery.db     # users, students, columns, scans, analysis history, settings, sessions
-├── models/         # downloaded GGUF files
+├── models/         # downloaded GGUF files and vision model projectors (*.mmproj.gguf)
 ├── engine/         # downloaded llama.cpp
 └── uploads/ocr/    # scanned document images
 ```
@@ -252,6 +272,8 @@ GET  /health                         liveness check (no auth)
 POST /api/v1/login | /logout         GET /api/v1/me      POST /api/v1/me/password
 GET/POST /api/v1/users               PUT/DELETE /api/v1/users/{id}      (permission: users)
 GET  /api/v1/export/students.csv?q=&group=&sort=   /activities.csv   /analyses.csv   (permission: export)
+GET  /api/v1/export/documents.csv?student_id=&q=&group=   /ocr-images.zip?…   (permission: export)
+GET  /api/v1/usage/stats             model usage statistics (permission: models)
 GET  /api/v1/import/template.csv     POST /api/v1/students/{id}/records     DELETE /api/v1/records/{id}   (permission: import)
 GET  /api/v1/stats?group=            data for the Statistics tab
 GET  /api/v1/engine/status           POST /api/v1/engine/install        (install: models)
@@ -276,11 +298,11 @@ POST /api/v1/columns/templates       apply a column template (permission: import
 PUT/DELETE /api/v1/columns/{id}      update/delete a column (permission: import)
 GET  /api/v1/ocr/status              tesseract availability
 POST /api/v1/ocr/recognize           upload image and run OCR (permission: import)
+POST /api/v1/ocr/analyze             recognise a document with a model (permission: analyze)
 POST /api/v1/ocr/parse               parse/edit text (permission: import)
 POST /api/v1/ocr/apply               add to portfolio, save school/custom value (permission: import)
-POST /api/v1/ocr/compare             compare models on a document (permission: analyze)
 GET  /api/v1/ocr/history             scan history
-GET  /api/v1/ocr/model-stats         per-model comparison statistics
+GET  /api/v1/ocr/model-stats         per-model document recognition statistics
 GET/DELETE /api/v1/ocr/scans/{id}    scan with results; delete (permission: import)
 GET  /api/v1/ocr/scans/{id}/image    scan image
 POST /api/v1/ocr/results/{id}/rating rate a model result 1–5 (permission: import)
@@ -299,9 +321,9 @@ docker build -t <registry>/eduquery:latest .
 
 Requires Rust ≥ 1.80. Layout: `src/llm.rs` — llama-server management, `src/server.rs` — HTTP API
 and permissions, `src/models.rs` — catalog and downloads, `src/bench.rs` — benchmarks and usage
-journal, `src/ocr.rs` — OCR, parsing and model comparison, `src/columns.rs` — custom columns,
+journal, `src/ocr.rs` — OCR, vision recognition, parsing and document application, `src/columns.rs` — custom columns,
 `src/users.rs` / `auth.rs` — accounts, permissions, limits and sessions, `src/admin_api.rs` —
-users, CSV export, engine, `src/students.rs` / `analysis.rs` / `labels.rs` — data, Russian labels
+users, CSV and ZIP export, model usage statistics, engine, `src/students.rs` / `analysis.rs` / `labels.rs` — data, Russian labels
 and prompts, `web/assets/app.js`, `stats.js`, `ocr.js` — client logic and scanning, `web/` — the UI.
 
 ## Troubleshooting
@@ -332,10 +354,14 @@ and prompts, `web/assets/app.js`, `stats.js`, `ocr.js` — client logic and scan
   not hit; if you still get 504, raise `proxy_read_timeout` (nginx) to a few minutes. Note such
   requests always answer `200`; a generation error arrives as `{"error": "..."}` in the body.
 - **OCR says tesseract is not installed** — Docker includes it; for local runs install
-  `tesseract-ocr` with Russian (`tesseract-ocr-rus`) or set `EDUQUERY_TESSERACT`. Until OCR is
-  available you can paste the document text manually and press "Parse text".
-- **Comparing models on a scan does nothing** — requires `analyze`, an installed engine and at
-  least one installed model; simple mode hides the comparison panel, switch to full view.
+  `tesseract-ocr` with Russian (`tesseract-ocr-rus`) or set `EDUQUERY_TESSERACT`. When a vision
+  model is installed the photo is recognised from the image; otherwise paste the document text
+  manually and press "Parse text".
+- **Document recognition by a model does not start** — requires `analyze`, an installed engine and
+  at least one installed model; to read photos you need a vision model with a projector
+  (`qwen2.5-vl-3b`), otherwise the OCR text is used.
+- **No model statistics** — the block is in Settings, visible with the `models` permission in full
+  mode; data is collected automatically on every AI call.
 - **Slow downloads inside Docker (works on the host)** — MTU mismatch: set `EDUQUERY_MTU` in
   `.env` to your host MTU (`ip link`).
 - **Container killed for memory** — raise `EDUQUERY_MEMORY_LIMIT` or use a smaller model.

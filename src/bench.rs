@@ -248,10 +248,7 @@ pub async fn start_benchmark(
         &params.system_prompt,
         &params.example_input,
         &params.example_answer,
-        &[ChatMessage {
-            role: "user".into(),
-            content: prompt,
-        }],
+        &[ChatMessage::text("user", prompt)],
     );
 
     let state2 = state.clone();

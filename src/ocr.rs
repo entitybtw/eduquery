@@ -1,5 +1,5 @@
-//! OCR-сканирование грамот и документов: tesseract, эвристический разбор полей,
-//! сохранение сканов и сравнение LLM-моделей на одном документе.
+//! Сканирование грамот и документов: загрузка фото, частичный OCR через tesseract,
+//! эвристический разбор, распознавание документа vision-моделью и портфолио.
 
 use axum::{
     extract::{Multipart, Path, State},
@@ -20,6 +20,7 @@ use crate::columns;
 use crate::llm::{ChatMessage, GenParams};
 use crate::server::{self, AppState};
 use crate::students;
+use base64::Engine as _;
 
 const MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
 
@@ -48,6 +49,9 @@ pub struct OcrFields {
     pub comment: String,
     #[serde(default)]
     pub category: String,
+    /// Текст документа, распознанный моделью (в том числе по фотографии).
+    #[serde(default)]
+    pub recognized_text: String,
 }
 
 fn err(msg: impl AsRef<str>, code: StatusCode) -> Response {
@@ -80,12 +84,15 @@ async fn tesseract_version(bin: &str) -> Result<String, String> {
 }
 
 pub async fn status_handler(State(state): State<Arc<AppState>>) -> Response {
+    let vision = pick_vision_model(&state);
     match tesseract_version(&state.tesseract_bin).await {
         Ok(version) => Json(json!({
             "available": true,
             "binary": state.tesseract_bin,
             "lang": state.tesseract_lang,
             "version": version,
+            "vision_available": vision.is_some(),
+            "vision_model": vision,
         }))
         .into_response(),
         Err(message) => Json(json!({
@@ -93,6 +100,8 @@ pub async fn status_handler(State(state): State<Arc<AppState>>) -> Response {
             "binary": state.tesseract_bin,
             "lang": state.tesseract_lang,
             "message": message,
+            "vision_available": vision.is_some(),
+            "vision_model": vision,
         }))
         .into_response(),
     }
@@ -552,6 +561,9 @@ fn extract_school(text: &str) -> String {
 /// Разобрать поля документа из сырого OCR-текста.
 pub fn parse_fields(text: &str) -> OcrFields {
     let cleaned = clean_text(text);
+    if cleaned.is_empty() {
+        return OcrFields::default();
+    }
     let lower = cleaned.to_lowercase().replace('ё', "е");
     let (doc_type, category) = detect_doc_type(&lower);
     let title = detect_title(&cleaned, &doc_type);
@@ -574,6 +586,7 @@ pub fn parse_fields(text: &str) -> OcrFields {
         date,
         comment: String::new(),
         category,
+        recognized_text: cleaned,
     }
 }
 
@@ -704,7 +717,80 @@ fn fields_summary(f: &OcrFields) -> Value {
         "date": f.date,
         "comment": f.comment,
         "category": f.category,
+        "recognized_text": f.recognized_text,
     })
+}
+
+fn model_display_name(id: &str) -> String {
+    crate::models::catalog_entry(id)
+        .map(|c| c.name.to_string())
+        .unwrap_or_else(|| id.to_string())
+}
+
+/// Идентификатор активной модели (по имени файла `<id>.gguf`).
+fn active_model_id(state: &AppState) -> Option<String> {
+    let path = state.engine.active_model()?;
+    std::path::Path::new(&path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+}
+
+/// Установленная vision-модель с проектором: сначала активная, затем из каталога, затем любая.
+fn pick_vision_model(state: &AppState) -> Option<String> {
+    let files = state.store.list_files();
+    let with_mmproj: Vec<String> = files
+        .into_iter()
+        .filter(|(id, _)| state.store.has_mmproj(id))
+        .map(|(id, _)| id)
+        .collect();
+    if with_mmproj.is_empty() {
+        return None;
+    }
+    if let Some(active) = active_model_id(state) {
+        if with_mmproj.iter().any(|id| id == &active) {
+            return Some(active);
+        }
+    }
+    if let Some(id) = with_mmproj.iter().find(|id| crate::models::is_vision(id)) {
+        return Some(id.clone());
+    }
+    with_mmproj.first().cloned()
+}
+
+fn installed_model_ids(state: &AppState) -> Vec<String> {
+    state
+        .store
+        .list_files()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect()
+}
+
+/// Выбрать модель для анализа документа: явная → vision → активная → первая установленная.
+fn select_analyze_model(state: &AppState, explicit: Option<&str>) -> Result<String, String> {
+    if let Some(raw) = explicit {
+        let id = server::sanitize_id(raw.trim());
+        if !id.is_empty() {
+            if !state.store.path_for(&id).exists() {
+                return Err(format!(
+                    "модель «{id}» не найдена — скачайте её в разделе «Модели»"
+                ));
+            }
+            return Ok(id);
+        }
+    }
+    if let Some(id) = pick_vision_model(state) {
+        return Ok(id);
+    }
+    if let Some(active) = active_model_id(state) {
+        if state.store.path_for(&active).exists() {
+            return Ok(active);
+        }
+    }
+    installed_model_ids(state)
+        .into_iter()
+        .next()
+        .ok_or_else(|| "нет установленных моделей — скачайте модель в разделе «Модели»".to_string())
 }
 
 async fn run_tesseract(state: &AppState, path: &std::path::Path) -> Result<String, String> {
@@ -789,11 +875,16 @@ pub async fn recognize_handler(
         return err(format!("не удалось сохранить изображение: {e}"), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
-    let text = match run_tesseract(&state, &full_path).await {
-        Ok(t) => t,
+    let (text, ocr_error) = match run_tesseract(&state, &full_path).await {
+        Ok(t) => (t, None),
         Err(msg) => {
-            let _ = std::fs::remove_file(&full_path);
-            return err(msg, StatusCode::SERVICE_UNAVAILABLE);
+            // Без tesseract фотографию всё ещё может прочитать vision-модель.
+            if pick_vision_model(&state).is_some() {
+                (String::new(), Some(msg))
+            } else {
+                let _ = std::fs::remove_file(&full_path);
+                return err(msg, StatusCode::SERVICE_UNAVAILABLE);
+            }
         }
     };
 
@@ -806,8 +897,8 @@ pub async fn recognize_handler(
         let student_id = matched.as_ref().map(|m| m.student_id);
         let inserted = conn.execute(
             "INSERT INTO ocr_scans(original_filename, image_path, mime, size_bytes, ocr_text,
-                                   fields_json, parser_fields_json, student_id, status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'recognized')",
+                                   fields_json, parser_fields_json, student_id, status, error)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'recognized', ?9)",
             params![
                 original_name.chars().take(180).collect::<String>(),
                 relative,
@@ -816,7 +907,8 @@ pub async fn recognize_handler(
                 text,
                 fields_json,
                 fields_json,
-                student_id
+                student_id,
+                ocr_error.clone().unwrap_or_default()
             ],
         );
         if let Err(e) = inserted {
@@ -825,6 +917,7 @@ pub async fn recognize_handler(
         (conn.last_insert_rowid(), matched)
     };
 
+    let vision_available = pick_vision_model(&state).is_some();
     Json(json!({
         "status": "ok",
         "scan_id": scan_id,
@@ -833,6 +926,8 @@ pub async fn recognize_handler(
         "parser_fields": fields_summary(&fields),
         "match": matched,
         "image_url": format!("/api/v1/ocr/scans/{scan_id}/image"),
+        "ocr_error": ocr_error,
+        "vision_available": vision_available,
     }))
     .into_response()
 }
@@ -918,6 +1013,137 @@ fn normalize_date_input(s: &str) -> String {
     chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
+/// Общий путь применения скана в портфолио: используется и ручной кнопкой,
+/// и автоматическим добавлением после анализа фотографии.
+fn apply_scan_to_portfolio(
+    state: &AppState,
+    scan_id: Option<i64>,
+    student_id: i64,
+    student_name: &str,
+    f: &OcrFields,
+    update_school: bool,
+    custom: &HashMap<String, String>,
+    used_result_id: Option<i64>,
+    auto_applied: bool,
+    scan_meta: Option<&(String, String, String)>,
+) -> Result<i64, String> {
+    let doc_type = f.doc_type.trim();
+    let title = if !f.title.trim().is_empty() {
+        f.title.trim().to_string()
+    } else if !doc_type.is_empty() {
+        doc_type.to_string()
+    } else {
+        "Достижение".to_string()
+    };
+    let category = if !f.category.trim().is_empty() {
+        f.category.trim().to_string()
+    } else if !doc_type.is_empty() {
+        doc_type.to_string()
+    } else {
+        "Достижение".to_string()
+    };
+    let mut comment_parts: Vec<String> = Vec::new();
+    if !f.result.trim().is_empty() {
+        comment_parts.push(f.result.trim().to_string());
+    }
+    if !f.comment.trim().is_empty() && !comment_parts.iter().any(|x| x == f.comment.trim()) {
+        comment_parts.push(f.comment.trim().to_string());
+    }
+    if let Some(m) = scan_meta {
+        if !m.1.trim().is_empty() {
+            comment_parts.push(format!("Источник: {} (OCR)", m.1.trim()));
+        }
+        if !m.2.trim().is_empty() {
+            comment_parts.push(format!("Файл: {}", m.2.trim()));
+        }
+    }
+    let comment = comment_parts.join(" · ");
+
+    let raw_text = scan_meta.map(|s| s.0.clone()).unwrap_or_default();
+    let recognized_text = if !f.recognized_text.trim().is_empty() {
+        f.recognized_text.trim().to_string()
+    } else {
+        raw_text.clone()
+    };
+    let image_url = match (scan_id, scan_meta) {
+        (Some(id), Some(m)) if !m.2.trim().is_empty() => {
+            Some(format!("/api/v1/ocr/scans/{id}/image"))
+        }
+        _ => None,
+    };
+    let mut details = json!({
+        "source": "ocr",
+        "scan_id": scan_id,
+        "doc_type": doc_type,
+        "result": f.result.trim(),
+        "student_name": f.student_name.trim(),
+        "school": f.school.trim(),
+        "group_name": f.group_name.trim(),
+        "raw_text": raw_text.chars().take(4000).collect::<String>(),
+        "recognized_text": recognized_text.chars().take(4000).collect::<String>(),
+    });
+    if let Some(url) = &image_url {
+        if let Some(obj) = details.as_object_mut() {
+            obj.insert("image_url".into(), json!(url));
+            obj.insert("photo".into(), json!(url));
+        }
+    }
+
+    let row = students::ImportRow {
+        kind: Some("portfolio".into()),
+        title: Some(title),
+        subject: Some(f.subject.trim().to_string()),
+        category: Some(category),
+        level: Some(f.level.trim().to_string()),
+        comment: Some(comment),
+        occurred_at: Some(normalize_date_input(&f.date)),
+        ..Default::default()
+    };
+    let activity_id = students::add_record_with_details(&state.db, student_id, &row, &details)
+        .map_err(|e| format!("не удалось добавить запись в портфолио: {e}"))?;
+
+    if update_school {
+        let school = f.school.trim();
+        if !school.is_empty() {
+            let _ = state.db.conn().execute(
+                "UPDATE students SET school = ?1, updated_at = datetime('now') WHERE id = ?2",
+                params![school, student_id],
+            );
+        }
+    }
+    if !custom.is_empty() {
+        if let Err(e) = columns::set_values(&state.db, student_id, custom) {
+            tracing::warn!("ocr apply custom: {e:#}");
+        }
+    }
+
+    if let Some(scan_id) = scan_id {
+        let conn = state.db.conn();
+        let fields_json = serde_json::to_string(f).unwrap_or_else(|_| "{}".into());
+        let _ = conn.execute(
+            "UPDATE ocr_scans SET fields_json = ?1, student_id = ?2, applied = 1,
+                    applied_activity_id = ?3, auto_applied = ?4, status = 'applied',
+                    error = '', updated_at = datetime('now')
+             WHERE id = ?5",
+            params![
+                fields_json,
+                student_id,
+                activity_id,
+                auto_applied as i64,
+                scan_id
+            ],
+        );
+        if let Some(rid) = used_result_id {
+            let _ = conn.execute(
+                "UPDATE ocr_model_results SET used = 1 WHERE id = ?1 AND scan_id = ?2",
+                params![rid, scan_id],
+            );
+        }
+    }
+    let _ = student_name;
+    Ok(activity_id)
+}
+
 pub async fn apply_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ApplyReq>,
@@ -955,97 +1181,21 @@ pub async fn apply_handler(
         return err("ученик не найден", StatusCode::NOT_FOUND);
     };
 
-    let f = &req.fields;
-    let doc_type = f.doc_type.trim();
-    let title = if !f.title.trim().is_empty() {
-        f.title.trim().to_string()
-    } else if !doc_type.is_empty() {
-        doc_type.to_string()
-    } else {
-        "Достижение".to_string()
-    };
-    let category = if !f.category.trim().is_empty() {
-        f.category.trim().to_string()
-    } else if !doc_type.is_empty() {
-        doc_type.to_string()
-    } else {
-        "Достижение".to_string()
-    };
-    let mut comment_parts: Vec<String> = Vec::new();
-    if !f.result.trim().is_empty() {
-        comment_parts.push(f.result.trim().to_string());
-    }
-    if !f.comment.trim().is_empty() && !comment_parts.iter().any(|x| x == f.comment.trim()) {
-        comment_parts.push(f.comment.trim().to_string());
-    }
-    if let Some(m) = &scan {
-        if !m.1.trim().is_empty() {
-            comment_parts.push(format!("Источник: {} (OCR)", m.1.trim()));
-        }
-        if !m.2.trim().is_empty() {
-            comment_parts.push(format!("Файл: {}", m.2.trim()));
-        }
-    }
-    let comment = comment_parts.join(" · ");
-
-    let raw_text = scan.as_ref().map(|s| s.0.clone()).unwrap_or_default();
-    let details = json!({
-        "source": "ocr",
-        "scan_id": req.scan_id,
-        "doc_type": doc_type,
-        "result": f.result.trim(),
-        "student_name": f.student_name.trim(),
-        "school": f.school.trim(),
-        "group_name": f.group_name.trim(),
-        "raw_text": raw_text.chars().take(2000).collect::<String>(),
-    });
-
-    let row = students::ImportRow {
-        kind: Some("portfolio".into()),
-        title: Some(title),
-        subject: Some(f.subject.trim().to_string()),
-        category: Some(category),
-        level: Some(f.level.trim().to_string()),
-        comment: Some(comment),
-        occurred_at: Some(normalize_date_input(&f.date)),
-        ..Default::default()
-    };
-    let activity_id = match students::add_record_with_details(&state.db, req.student_id, &row, &details) {
+    let activity_id = match apply_scan_to_portfolio(
+        &state,
+        req.scan_id,
+        req.student_id,
+        &student_name,
+        &req.fields,
+        req.update_school,
+        &req.custom,
+        req.used_result_id,
+        false,
+        scan.as_ref(),
+    ) {
         Ok(id) => id,
-        Err(e) => return err(format!("не удалось добавить запись в портфолио: {e}"), StatusCode::BAD_REQUEST),
+        Err(e) => return err(e, StatusCode::BAD_REQUEST),
     };
-
-    if req.update_school {
-        let school = f.school.trim();
-        if !school.is_empty() {
-            let _ = state.db.conn().execute(
-                "UPDATE students SET school = ?1, updated_at = datetime('now') WHERE id = ?2",
-                params![school, req.student_id],
-            );
-        }
-    }
-    if !req.custom.is_empty() {
-        if let Err(e) = columns::set_values(&state.db, req.student_id, &req.custom) {
-            tracing::warn!("ocr apply custom: {e:#}");
-        }
-    }
-
-    if let Some(scan_id) = req.scan_id {
-        let conn = state.db.conn();
-        let fields_json = serde_json::to_string(f).unwrap_or_else(|_| "{}".into());
-        let _ = conn.execute(
-            "UPDATE ocr_scans SET fields_json = ?1, student_id = ?2, applied = 1,
-                    applied_activity_id = ?3, status = 'applied', updated_at = datetime('now')
-             WHERE id = ?4",
-            params![fields_json, req.student_id, activity_id, scan_id],
-        );
-        if let Some(rid) = req.used_result_id {
-            let _ = conn.execute(
-                "UPDATE ocr_model_results SET used = 1 WHERE id = ?1 AND scan_id = ?2",
-                params![rid, scan_id],
-            );
-        }
-    }
 
     Json(json!({
         "status": "ok",
@@ -1056,21 +1206,35 @@ pub async fn apply_handler(
     .into_response()
 }
 
-// ─────────────────────────────── HTTP: сравнение моделей ───────────────────────────────
+// ─────────────────────────────── HTTP: распознавание документа моделью ───────────────────────────────
 
 const OCR_SYSTEM_PROMPT: &str = "\
-Ты извлекаешь структурированные данные из текста грамоты, диплома, сертификата или благодарности. \
+Ты распознаёшь грамоты, дипломы, сертификаты, благодарности и другие документы об успехах ученика. \
+Если передано изображение — анализируй само изображение целиком: расположение и порядок текстовых блоков, заголовки, рамки, шрифты, логотипы, эмблемы, гербы, печати, штампы, подписи и даты. \
+Определяй тип документа и организацию/школу в том числе по логотипу, эмблеме и печатям, а не только по отдельным словам. \
+Если передан только текст OCR — он может быть частичным и с ошибками; восстанови документ по смыслу. \
 Отвечай ТОЛЬКО одним JSON-объектом без пояснений и без markdown. \
-Используй ключи: doc_type, title, student_name, school, group_name, level, result, subject, date, comment, category. \
-Не придумывай данные, которых нет в тексте: если поле не встречается, оставь пустую строку. \
-Дату верни в формате ГГГГ-ММ-ДД, если она есть в тексте. \
-level — один из вариантов: Школьный, Муниципальный, Региональный, Всероссийский, Международный или пустая строка. \
-doc_type и category — вид документа: Грамота, Диплом, Благодарность, Сертификат, Достижение.";
+Используй ключи: recognized_text, doc_type, title, student_name, school, group_name, level, result, subject, date, comment, category. \
+recognized_text — полный распознанный текст документа в логическом порядке, как он написан на изображении. \
+doc_type и category — вид документа: Грамота, Диплом, Благодарность, Сертификат, Медаль или Достижение. \
+Не придумывай данные, которых нет в документе: если поле не встречается, оставь пустую строку. \
+Дату верни в формате ГГГГ-ММ-ДД, если она есть в документе. \
+level — один из вариантов: Школьный, Муниципальный, Региональный, Всероссийский, Международный или пустая строка.";
 
 fn build_ocr_extract_prompt(text: &str) -> String {
     format!(
-        "Текст документа, распознанный OCR:\n---\n{}\n---\n\nВерни JSON с полями документа.",
+        "OCR-текст документа (частичный, может содержать ошибки и пропуски):\n---\n{}\n---\n\nВосстанови документ по смыслу и верни JSON с полями документа, включая recognized_text (полный исправленный текст документа).",
         text.chars().take(8000).collect::<String>()
+    )
+}
+
+fn build_ocr_vision_prompt() -> String {
+    String::from(
+        "На изображении — документ ученика (грамота, диплом, сертификат, благодарность или другой). \
+Самостоятельно прочитай изображение: определи расположение и порядок блоков, заголовки, логотип/эмблему/герб, печати, штампы, подписи и даты. \
+По оформлению и логотипу пойми, какой это документ и какая организация/школа его выдала. \
+Верни JSON с полями документа, включая recognized_text — полный текст документа в логическом порядке. \
+Не пересказывай документ, а распознай его текст и реквизиты.",
     )
 }
 
@@ -1108,6 +1272,14 @@ fn fields_from_llm_value(v: &Value) -> OcrFields {
         date: pick(v, &["date", "issued_at", "дата", "дата_выдачи"]),
         comment: pick(v, &["comment", "description", "комментарий", "описание"]),
         category: pick(v, &["category", "категория", "вид_документа"]),
+        recognized_text: pick(v, &[
+            "recognized_text",
+            "text",
+            "ocr_text",
+            "распознанный_текст",
+            "текст",
+            "document_text",
+        ]),
     };
     if f.category.is_empty() && !f.doc_type.is_empty() {
         f.category = f.doc_type.clone();
@@ -1116,6 +1288,114 @@ fn fields_from_llm_value(v: &Value) -> OcrFields {
         f.title = f.doc_type.clone();
     }
     f.date = extract_date(&f.date);
+    f.recognized_text = clean_text(&f.recognized_text);
+    f
+}
+
+fn normalize_level(raw: &str) -> String {
+    let lower = raw.trim().to_lowercase();
+    if lower.is_empty() {
+        return String::new();
+    }
+    for (needle, canon) in [
+        ("международ", "Международный"),
+        ("всероссий", "Всероссийский"),
+        ("регион", "Региональный"),
+        ("муницип", "Муниципальный"),
+        ("школьн", "Школьный"),
+    ] {
+        if lower.contains(needle) {
+            return canon.to_string();
+        }
+    }
+    String::new()
+}
+
+fn is_generic_title(title: &str, doc_type: &str) -> bool {
+    let t = title.trim().to_lowercase();
+    if t.is_empty() {
+        return true;
+    }
+    let dt = doc_type.trim().to_lowercase();
+    if !dt.is_empty() && (t == dt || t.contains(&dt)) {
+        return true;
+    }
+    matches!(
+        t.as_str(),
+        "награждается"
+            | "награждение"
+            | "грамота"
+            | "диплом"
+            | "сертификат"
+            | "благодарность"
+            | "благодарственное письмо"
+            | "почетная грамота"
+            | "почётная грамота"
+    )
+}
+
+/// Слияние эвристического разбора и ответа модели.
+///
+/// Для текстовых моделей (они видят только OCR-текст) приоритет у эвристики:
+/// модель заполняет пустые поля, но не затирает уже найденные. Для vision-моделей
+/// приоритет у ответа модели, кроме заведомо некорректных значений (неизвестный
+/// уровень, общий заголовок «Награждается»). Распознанный текст не укорачиваем:
+/// если модель вернула лишь заголовок, оставляем полный текст OCR.
+fn merge_ocr_fields(base: &OcrFields, ai: &OcrFields, used_vision: bool) -> OcrFields {
+    let choose = |b: &str, a: &str| -> String {
+        let b = b.trim();
+        let a = a.trim();
+        if a.is_empty() {
+            return b.to_string();
+        }
+        if b.is_empty() || used_vision {
+            return a.to_string();
+        }
+        b.to_string()
+    };
+    let ai_level = normalize_level(&ai.level);
+    let base_level = normalize_level(&base.level);
+    let level = if !ai_level.is_empty() && (base_level.is_empty() || used_vision) {
+        ai_level
+    } else if !base_level.is_empty() {
+        base_level
+    } else {
+        String::new()
+    };
+    let ai_title_ok = !is_generic_title(&ai.title, &ai.doc_type);
+    let title = if ai_title_ok || base.title.trim().is_empty() {
+        choose(&base.title, &ai.title)
+    } else {
+        base.title.trim().to_string()
+    };
+    let ai_text = ai.recognized_text.trim();
+    let base_text = base.recognized_text.trim();
+    let recognized_text = if ai_text.is_empty() {
+        base_text.to_string()
+    } else if used_vision || base_text.is_empty() {
+        ai_text.to_string()
+    } else if ai_text.chars().count() * 2 >= base_text.chars().count() {
+        ai_text.to_string()
+    } else {
+        base_text.to_string()
+    };
+    let mut f = OcrFields {
+        doc_type: choose(&base.doc_type, &ai.doc_type),
+        title,
+        student_name: choose(&base.student_name, &ai.student_name),
+        school: choose(&base.school, &ai.school),
+        group_name: choose(&base.group_name, &ai.group_name),
+        level,
+        result: choose(&base.result, &ai.result),
+        subject: choose(&base.subject, &ai.subject),
+        date: choose(&base.date, &ai.date),
+        comment: choose(&base.comment, &ai.comment),
+        category: choose(&base.category, &ai.category),
+        recognized_text,
+    };
+    if !ai.doc_type.trim().is_empty() && ai.category.trim().is_empty() && f.category.trim().is_empty() {
+        f.category = ai.doc_type.trim().to_string();
+    }
     f
 }
 
@@ -1145,7 +1425,8 @@ fn parse_llm_fields(raw: &str) -> (OcrFields, bool) {
                     || !f.student_name.is_empty()
                     || !f.school.is_empty()
                     || !f.result.is_empty()
-                    || !f.date.is_empty();
+                    || !f.date.is_empty()
+                    || !f.recognized_text.is_empty();
                 return (f, ok);
             }
         }
@@ -1160,7 +1441,8 @@ fn parse_llm_fields(raw: &str) -> (OcrFields, bool) {
                         || !f.student_name.is_empty()
                         || !f.school.is_empty()
                         || !f.result.is_empty()
-                        || !f.date.is_empty();
+                        || !f.date.is_empty()
+                        || !f.recognized_text.is_empty();
                     return (f, ok);
                 }
             }
@@ -1204,69 +1486,99 @@ fn agreement_score(a: &OcrFields, b: &OcrFields) -> Option<f64> {
 }
 
 #[derive(Deserialize)]
-pub struct CompareReq {
+pub struct AnalyzeReq {
     #[serde(default)]
     pub scan_id: Option<i64>,
     #[serde(default)]
     pub text: Option<String>,
-    pub model_ids: Vec<String>,
+    #[serde(default)]
+    pub model_id: Option<String>,
     #[serde(default)]
     pub params: Option<Value>,
+    #[serde(default = "default_true")]
+    pub auto_apply: bool,
+    #[serde(default)]
+    pub student_id: Option<i64>,
+    #[serde(default)]
+    pub update_school: bool,
 }
 
-pub async fn compare_handler(
+fn default_true() -> bool {
+    true
+}
+
+struct AnalyzeInput {
+    state: Arc<AppState>,
+    scan_id: i64,
+    result_id: i64,
+    model_id: String,
+    model_name: String,
+    path: std::path::PathBuf,
+    messages: Vec<ChatMessage>,
+    params: GenParams,
+    text: String,
+    baseline: OcrFields,
+    filename: String,
+    image_path: String,
+    use_vision: bool,
+    already_applied: bool,
+    explicit_student_id: Option<i64>,
+    update_school: bool,
+    auto_apply: bool,
+}
+
+/// Распознать документ моделью (vision по фото или текстовая по OCR-тексту),
+/// сохранить поля/метрики и при уверенном совпадении сразу добавить в портфолио.
+pub async fn analyze_handler(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<CompareReq>,
+    Json(req): Json<AnalyzeReq>,
 ) -> Response {
-    // Подготовка: скан и текст.
-    let (scan_id, text, baseline) = {
-        let conn = state.db.conn();
-        if let Some(scan_id) = req.scan_id {
-            let row: Option<String> = match conn
-                .query_row(
-                    "SELECT ocr_text FROM ocr_scans WHERE id = ?1",
-                    params![scan_id],
-                    |r| r.get(0),
-                )
-                .optional()
-            {
-                Ok(v) => v,
-                Err(e) => return err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
+    let scan_row: Option<(String, String, String, String, i64)> = if let Some(scan_id) = req.scan_id {
+        match state
+            .db
+            .conn()
+            .query_row(
+                "SELECT ocr_text, original_filename, image_path, mime, applied
+                 FROM ocr_scans WHERE id = ?1",
+                params![scan_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()
+        {
+            Ok(v) => v,
+            Err(e) => return err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    } else {
+        None
+    };
+    if req.scan_id.is_some() && scan_row.is_none() {
+        return err("скан не найден", StatusCode::NOT_FOUND);
+    }
+
+    let override_text = req
+        .text
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+
+    let (scan_id, stored_text, filename, image_path, mime, already_applied) = match scan_row {
+        Some((t, f, p, m, applied)) => (
+            req.scan_id.unwrap_or_default(),
+            t,
+            f,
+            p,
+            m,
+            applied != 0,
+        ),
+        None => {
+            let text = match override_text.clone() {
+                Some(t) => t,
+                None => return err("выберите скан или введите текст документа", StatusCode::BAD_REQUEST),
             };
-            let Some(stored_text) = row else {
-                return err("скан не найден", StatusCode::NOT_FOUND);
-            };
-            let text = req
-                .text
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .unwrap_or(stored_text);
-            if text.trim().is_empty() {
-                return err("нет текста документа для сравнения моделей", StatusCode::BAD_REQUEST);
-            }
-            let parser = parse_fields(&text);
-            let _ = conn.execute(
-                "UPDATE ocr_scans SET ocr_text = ?1, parser_fields_json = ?2, updated_at = datetime('now') WHERE id = ?3",
-                params![text, serde_json::to_string(&parser).unwrap_or_else(|_| "{}".into()), scan_id],
-            );
-            // Сравниваем модели с актуальным эвристическим разбором текста,
-            // в том числе если пользователь поправил текст перед сравнением.
-            (scan_id, text, parser)
-        } else {
-            let text = req
-                .text
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|s| s.to_string())
-                .unwrap_or_default();
-            if text.is_empty() {
-                return err("выберите скан или введите текст документа", StatusCode::BAD_REQUEST);
-            }
             let parser = parse_fields(&text);
             let fields_json = serde_json::to_string(&parser).unwrap_or_else(|_| "{}".into());
+            let conn = state.db.conn();
             if let Err(e) = conn.execute(
                 "INSERT INTO ocr_scans(ocr_text, fields_json, parser_fields_json, status)
                  VALUES (?1, ?2, ?2, 'recognized')",
@@ -1274,126 +1586,324 @@ pub async fn compare_handler(
             ) {
                 return err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR);
             }
-            (conn.last_insert_rowid(), text, parser)
+            (conn.last_insert_rowid(), text, String::new(), String::new(), String::new(), false)
         }
     };
 
-    // Установленные модели, без дублей.
-    let mut models: Vec<(String, String, std::path::PathBuf)> = Vec::new();
-    for raw in req.model_ids.iter().take(12) {
-        let id = server::sanitize_id(raw);
-        if id.is_empty() || models.iter().any(|(m, _, _)| m == &id) {
-            continue;
-        }
-        let path = state.store.path_for(&id);
-        if !path.exists() {
-            return err(format!("модель «{id}» не найдена — сначала скачайте её"), StatusCode::BAD_REQUEST);
-        }
-        let name = crate::models::catalog_entry(&id)
-            .map(|c| c.name.to_string())
-            .unwrap_or_else(|| id.clone());
-        models.push((id, name, path));
+    let text = override_text.unwrap_or(stored_text);
+    let baseline = parse_fields(&text);
+
+    let model_id = match select_analyze_model(&state, req.model_id.as_deref()) {
+        Ok(id) => id,
+        Err(e) => return err(e, StatusCode::BAD_REQUEST),
+    };
+    let path = state.store.path_for(&model_id);
+    if !path.exists() {
+        return err(
+            format!("модель «{model_id}» не найдена — скачайте её в разделе «Модели»"),
+            StatusCode::BAD_REQUEST,
+        );
     }
-    if models.is_empty() {
-        return err("выберите хотя бы одну установленную модель", StatusCode::BAD_REQUEST);
+    let model_name = model_display_name(&model_id);
+
+    // Если у модели есть проектор и у скана есть фото — отправляем изображение.
+    let mut use_vision = false;
+    let mut image_data_url: Option<String> = None;
+    if !image_path.trim().is_empty() && state.store.has_mmproj(&model_id) {
+        let file_path = if std::path::Path::new(&image_path).is_absolute() {
+            std::path::PathBuf::from(&image_path)
+        } else {
+            state.data_dir.join(&image_path)
+        };
+        if let Ok(bytes) = std::fs::read(&file_path) {
+            let mime = if !mime.trim().is_empty() {
+                mime.trim().to_string()
+            } else if let Some((_, m)) = image_kind(&bytes) {
+                m.to_string()
+            } else {
+                "image/jpeg".to_string()
+            };
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            image_data_url = Some(format!("data:{mime};base64,{encoded}"));
+            use_vision = true;
+        } else if text.trim().is_empty() {
+            return err(
+                "файл изображения не найден, а текста для анализа нет",
+                StatusCode::NOT_FOUND,
+            );
+        }
+    }
+    if !use_vision && text.trim().is_empty() {
+        if !image_path.trim().is_empty() {
+            return err(
+                "выбранная модель не поддерживает изображения, а OCR-текст пуст — установите vision-модель или введите текст вручную",
+                StatusCode::BAD_REQUEST,
+            );
+        }
+        return err("нет текста документа для анализа", StatusCode::BAD_REQUEST);
     }
 
     let mut params = server::merged_params(&state, req.params.as_ref());
     params.temperature = 0.1;
-    params.max_tokens = params.max_tokens.clamp(192, 512);
-    // Сравнение идёт по фиксированной инструкции извлечения, без общего промпта анализа.
+    params.max_tokens = params.max_tokens.clamp(384, 1536);
     params.system_prompt = OCR_SYSTEM_PROMPT.to_string();
     params.example_input = String::new();
     params.example_answer = String::new();
 
-    let user_prompt = build_ocr_extract_prompt(&text);
+    let user_message = if use_vision {
+        let mut msg = ChatMessage::text("user", build_ocr_vision_prompt());
+        if let Some(url) = image_data_url {
+            msg.images.push(url);
+        }
+        msg
+    } else {
+        ChatMessage::text("user", build_ocr_extract_prompt(&text))
+    };
     let messages = vec![
-        ChatMessage { role: "system".into(), content: OCR_SYSTEM_PROMPT.to_string() },
-        ChatMessage { role: "user".into(), content: user_prompt },
+        ChatMessage::text("system", OCR_SYSTEM_PROMPT),
+        user_message,
     ];
 
-    // Создаём строки результатов (pending), чтобы прогресс и частичные результаты были в БД.
-    let mut result_ids: Vec<(i64, String, String, std::path::PathBuf)> = Vec::new();
-    {
+    let result_id = {
         let conn = state.db.conn();
-        for (id, name, path) in models {
-            if let Err(e) = conn.execute(
-                "INSERT INTO ocr_model_results(scan_id, model_id, model_name) VALUES (?1, ?2, ?3)",
-                params![scan_id, id, name],
-            ) {
-                return err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR);
-            }
-            result_ids.push((conn.last_insert_rowid(), id, name, path));
+        if let Err(e) = conn.execute(
+            "INSERT INTO ocr_model_results(scan_id, model_id, model_name, used_vision)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![scan_id, model_id, model_name, use_vision as i64],
+        ) {
+            return err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR);
         }
-    }
+        conn.last_insert_rowid()
+    };
 
-    let state2 = state.clone();
-    server::keepalive(async move {
-        run_compare(state2, scan_id, text, baseline, result_ids, messages, params).await
-    })
+    let input = AnalyzeInput {
+        state: state.clone(),
+        scan_id,
+        result_id,
+        model_id,
+        model_name,
+        path,
+        messages,
+        params,
+        text,
+        baseline,
+        filename,
+        image_path,
+        use_vision,
+        already_applied,
+        explicit_student_id: req.student_id,
+        update_school: req.update_school,
+        auto_apply: req.auto_apply,
+    };
+    server::keepalive(async move { run_analyze(input).await })
 }
 
-async fn run_compare(
-    state: Arc<AppState>,
-    scan_id: i64,
-    text: String,
-    baseline: OcrFields,
-    result_ids: Vec<(i64, String, String, std::path::PathBuf)>,
-    messages: Vec<ChatMessage>,
-    params: GenParams,
-) -> Response {
-    let _ = text;
-    for (rid, model_id, model_name, path) in result_ids {
-        {
+async fn run_analyze(input: AnalyzeInput) -> Response {
+    let AnalyzeInput {
+        state,
+        scan_id,
+        result_id,
+        model_id,
+        model_name,
+        path,
+        messages,
+        params,
+        text,
+        baseline,
+        filename,
+        image_path,
+        use_vision,
+        already_applied,
+        explicit_student_id,
+        update_school,
+        auto_apply,
+    } = input;
+
+    {
+        let conn = state.db.conn();
+        let _ = conn.execute(
+            "UPDATE ocr_model_results SET status = 'running' WHERE id = ?1",
+            params![result_id],
+        );
+    }
+
+    let out = match state.engine.generate(&path, &messages, &params).await {
+        Ok(o) => o,
+        Err(e) => {
+            let msg = format!("{e:#}");
+            server::record_usage_error(&state.db, &model_id, "ocr_scan", &msg);
             let conn = state.db.conn();
             let _ = conn.execute(
-                "UPDATE ocr_model_results SET status = 'running' WHERE id = ?1",
-                params![rid],
+                "UPDATE ocr_model_results SET status = 'error', error = ?1 WHERE id = ?2",
+                params![msg, result_id],
             );
+            let _ = conn.execute(
+                "UPDATE ocr_scans SET error = ?1, last_model_id = ?2, updated_at = datetime('now')
+                 WHERE id = ?3",
+                params![msg, model_id, scan_id],
+            );
+            tracing::warn!("OCR-анализ скан #{scan_id}: {model_name} — ошибка: {msg}");
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": format!("ошибка анализа документа: {msg}")})),
+            )
+                .into_response();
         }
-        match state.engine.generate(&path, &messages, &params).await {
-            Ok(out) => {
-                server::record_usage(&state.db, &model_id, "ocr_compare", &out);
-                let (fields, parse_ok) = parse_llm_fields(&out.text);
-                let agreement = agreement_score(&baseline, &fields);
-                let fields_json = serde_json::to_string(&fields).unwrap_or_else(|_| "{}".into());
-                let _ = state.db.conn().execute(
-                    "UPDATE ocr_model_results SET status = 'ok', raw_answer = ?1, fields_json = ?2,
-                        parse_ok = ?3, agreement = ?4, prompt_tokens = ?5, completion_tokens = ?6,
-                        tokens_per_sec = ?7, duration_ms = ?8, loop_detected = ?9
-                     WHERE id = ?10",
-                    params![
-                        out.text,
-                        fields_json,
-                        parse_ok as i64,
-                        agreement,
-                        out.prompt_tokens as i64,
-                        out.completion_tokens as i64,
-                        out.tokens_per_sec,
-                        out.duration_ms as i64,
-                        out.loop_detected as i64,
-                        rid
-                    ],
-                );
-                tracing::info!(
-                    "OCR-сравнение скан #{scan_id}: {model_name} — {} ток/с, json={}, agreement={:?}",
-                    out.tokens_per_sec.round(),
-                    parse_ok,
-                    agreement
-                );
-            }
-            Err(e) => {
-                let msg = format!("{e:#}");
-                server::record_usage_error(&state.db, &model_id, "ocr_compare", &msg);
-                let _ = state.db.conn().execute(
-                    "UPDATE ocr_model_results SET status = 'error', error = ?1 WHERE id = ?2",
-                    params![msg, rid],
-                );
-                tracing::warn!("OCR-сравнение скан #{scan_id}: {model_name} — ошибка: {msg}");
+    };
+
+    server::record_usage(&state.db, &model_id, "ocr_scan", &out);
+    let (ai_fields, parse_ok) = parse_llm_fields(&out.text);
+    let mut fields = merge_ocr_fields(&baseline, &ai_fields, use_vision);
+    if fields.recognized_text.trim().is_empty() && !text.trim().is_empty() {
+        fields.recognized_text = text.clone();
+    }
+    let effective_text = if !text.trim().is_empty() {
+        text.clone()
+    } else {
+        fields.recognized_text.clone()
+    };
+    let agreement = agreement_score(&baseline, &ai_fields);
+    let fields_json = serde_json::to_string(&fields).unwrap_or_else(|_| "{}".into());
+
+    let matched = {
+        let conn = state.db.conn();
+        match_student_conn(&conn, &fields, &effective_text)
+    };
+
+    {
+        let conn = state.db.conn();
+        let _ = conn.execute(
+            "UPDATE ocr_model_results SET status = 'ok', raw_answer = ?1, fields_json = ?2,
+                parse_ok = ?3, agreement = ?4, prompt_tokens = ?5, completion_tokens = ?6,
+                tokens_per_sec = ?7, duration_ms = ?8, loop_detected = ?9, used_vision = ?10
+             WHERE id = ?11",
+            params![
+                out.text,
+                fields_json,
+                parse_ok as i64,
+                agreement,
+                out.prompt_tokens as i64,
+                out.completion_tokens as i64,
+                out.tokens_per_sec,
+                out.duration_ms as i64,
+                out.loop_detected as i64,
+                use_vision as i64,
+                result_id
+            ],
+        );
+        let matched_id = matched.as_ref().map(|m| m.student_id);
+        let _ = conn.execute(
+            "UPDATE ocr_scans SET ocr_text = ?1, fields_json = ?2, student_id = COALESCE(?3, student_id),
+                    last_model_id = ?4, error = '', updated_at = datetime('now')
+             WHERE id = ?5",
+            params![effective_text, fields_json, matched_id, model_id, scan_id],
+        );
+    }
+
+    let explicit_student = explicit_student_id.and_then(|sid| {
+        state
+            .db
+            .conn()
+            .query_row(
+                "SELECT full_name FROM students WHERE id = ?1",
+                params![sid],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .map(|name| (sid, name))
+    });
+    let confident_match = matched.as_ref().and_then(|m| {
+        if m.confidence >= 0.75 {
+            Some((m.student_id, m.full_name.clone()))
+        } else {
+            None
+        }
+    });
+    let target = explicit_student.or(confident_match);
+
+    let mut auto_applied = false;
+    let mut apply_error: Option<String> = None;
+    let mut applied_activity_id: Option<i64> = None;
+    if auto_apply && !already_applied {
+        if let Some((sid, sname)) = target {
+            let meta = (effective_text.clone(), filename.clone(), image_path.clone());
+            match apply_scan_to_portfolio(
+                &state,
+                Some(scan_id),
+                sid,
+                &sname,
+                &fields,
+                update_school,
+                &HashMap::new(),
+                Some(result_id),
+                true,
+                Some(&meta),
+            ) {
+                Ok(activity_id) => {
+                    auto_applied = true;
+                    applied_activity_id = Some(activity_id);
+                }
+                Err(e) => {
+                    tracing::warn!("OCR-анализ скан #{scan_id}: не удалось автоматически добавить в портфолио: {e}");
+                    apply_error = Some(e);
+                }
             }
         }
     }
-    scan_detail_response(&state, scan_id)
+
+    let (applied, applied_activity_id, final_student_id, final_student_name) = {
+        let conn = state.db.conn();
+        let row: Option<(i64, Option<i64>, Option<i64>, Option<String>)> = conn
+            .query_row(
+                "SELECT s.applied, s.applied_activity_id, s.student_id, st.full_name
+                 FROM ocr_scans s LEFT JOIN students st ON st.id = s.student_id
+                 WHERE s.id = ?1",
+                params![scan_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        match row {
+            Some((ap, act, sid, sname)) => (
+                ap != 0,
+                applied_activity_id.or(act),
+                sid,
+                sname,
+            ),
+            None => (auto_applied, applied_activity_id, None, None),
+        }
+    };
+
+    tracing::info!(
+        "OCR-анализ скан #{scan_id}: {model_name} (vision={use_vision}) — {} ток/с, json={parse_ok}, авто={auto_applied}",
+        out.tokens_per_sec.round()
+    );
+
+    Json(json!({
+        "status": "ok",
+        "scan_id": scan_id,
+        "result_id": result_id,
+        "model_id": model_id,
+        "model_name": model_name,
+        "used_vision": use_vision,
+        "text": effective_text,
+        "recognized_text": fields.recognized_text,
+        "fields": fields_summary(&fields),
+        "parser_fields": fields_summary(&baseline),
+        "match": matched,
+        "auto_applied": auto_applied,
+        "applied": applied,
+        "applied_activity_id": applied_activity_id,
+        "student_id": final_student_id,
+        "student_name": final_student_name,
+        "apply_error": apply_error,
+        "parse_ok": parse_ok,
+        "agreement": agreement,
+    }))
+    .into_response()
 }
 
 // ─────────────────────────────── HTTP: чтение и статистика ───────────────────────────────
@@ -1418,8 +1928,9 @@ fn model_result_json(r: &Row<'_>) -> rusqlite::Result<Value> {
         "duration_ms": r.get::<_, i64>(13)?,
         "loop_detected": r.get::<_, i64>(14)? != 0,
         "used": r.get::<_, i64>(15)? != 0,
-        "rating": r.get::<_, i64>(16)?,
-        "created_at": r.get::<_, String>(17)?,
+        "used_vision": r.get::<_, i64>(16)? != 0,
+        "rating": r.get::<_, i64>(17)?,
+        "created_at": r.get::<_, String>(18)?,
     }))
 }
 
@@ -1427,11 +1938,57 @@ fn load_model_results(conn: &rusqlite::Connection, scan_id: i64) -> rusqlite::Re
     let mut stmt = conn.prepare(
         "SELECT id, scan_id, model_id, model_name, status, error, raw_answer, fields_json,
                 parse_ok, agreement, prompt_tokens, completion_tokens, tokens_per_sec,
-                duration_ms, loop_detected, used, rating, created_at
+                duration_ms, loop_detected, used, used_vision, rating, created_at
          FROM ocr_model_results WHERE scan_id = ?1 ORDER BY id",
     )?;
     let rows = stmt.query_map(params![scan_id], model_result_json)?;
     rows.collect()
+}
+
+/// Сканы с фотографиями, привязанные к ученику (для галереи документов в карточке).
+pub fn student_documents(db: &crate::db::Db, student_id: i64) -> Vec<Value> {
+    let conn = db.conn();
+    let mut stmt = match conn.prepare(
+        "SELECT id, created_at, original_filename, image_path, mime, size_bytes, ocr_text,
+                fields_json, applied, applied_activity_id, auto_applied, last_model_id, status
+         FROM ocr_scans
+         WHERE student_id = ?1 AND image_path <> ''
+         ORDER BY id DESC LIMIT 200",
+    ) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!("student_documents: {e}");
+            return Vec::new();
+        }
+    };
+    let rows = stmt.query_map(params![student_id], |r| {
+        let id: i64 = r.get(0)?;
+        let fields_raw: String = r.get(7)?;
+        let fields: Value = serde_json::from_str(&fields_raw).unwrap_or_else(|_| json!({}));
+        let text: String = r.get(6)?;
+        Ok(json!({
+            "id": id,
+            "created_at": r.get::<_, String>(1)?,
+            "original_filename": r.get::<_, String>(2)?,
+            "image_url": format!("/api/v1/ocr/scans/{id}/image"),
+            "mime": r.get::<_, String>(4)?,
+            "size_bytes": r.get::<_, i64>(5)?,
+            "ocr_text_preview": text.chars().take(400).collect::<String>(),
+            "fields": fields,
+            "applied": r.get::<_, i64>(8)? != 0,
+            "applied_activity_id": r.get::<_, Option<i64>>(9)?,
+            "auto_applied": r.get::<_, i64>(10)? != 0,
+            "last_model_id": r.get::<_, String>(11)?,
+            "status": r.get::<_, String>(12)?,
+        }))
+    });
+    match rows {
+        Ok(it) => it.filter_map(|x| x.ok()).collect(),
+        Err(e) => {
+            tracing::warn!("student_documents: {e}");
+            Vec::new()
+        }
+    }
 }
 
 pub fn scan_detail_response(state: &AppState, scan_id: i64) -> Response {
@@ -1440,7 +1997,8 @@ pub fn scan_detail_response(state: &AppState, scan_id: i64) -> Response {
         .query_row(
             "SELECT s.id, s.created_at, s.updated_at, s.original_filename, s.image_path, s.mime,
                     s.size_bytes, s.ocr_text, s.fields_json, s.parser_fields_json, s.student_id,
-                    s.applied, s.applied_activity_id, s.status, s.error, st.full_name
+                    s.applied, s.applied_activity_id, s.status, s.error, st.full_name,
+                    s.auto_applied, s.last_model_id
              FROM ocr_scans s LEFT JOIN students st ON st.id = s.student_id
              WHERE s.id = ?1",
             params![scan_id],
@@ -1472,6 +2030,8 @@ pub fn scan_detail_response(state: &AppState, scan_id: i64) -> Response {
                     "applied_activity_id": r.get::<_, Option<i64>>(12)?,
                     "status": r.get::<_, String>(13)?,
                     "error": r.get::<_, String>(14)?,
+                    "auto_applied": r.get::<_, i64>(16)? != 0,
+                    "last_model_id": r.get::<_, String>(17)?,
                 }))
             },
         )
@@ -1540,7 +2100,8 @@ pub async fn history_handler(State(state): State<Arc<AppState>>) -> Response {
                 (SELECT COUNT(*) FROM ocr_model_results r WHERE r.scan_id = s.id),
                 (SELECT COUNT(*) FROM ocr_model_results r WHERE r.scan_id = s.id AND r.status = 'ok'),
                 (SELECT AVG(r.agreement) FROM ocr_model_results r WHERE r.scan_id = s.id AND r.agreement IS NOT NULL),
-                CASE WHEN s.image_path <> '' THEN 1 ELSE 0 END
+                CASE WHEN s.image_path <> '' THEN 1 ELSE 0 END,
+                s.auto_applied, s.last_model_id
          FROM ocr_scans s LEFT JOIN students st ON st.id = s.student_id
          ORDER BY s.id DESC LIMIT 100",
     ) {
@@ -1565,6 +2126,8 @@ pub async fn history_handler(State(state): State<Arc<AppState>>) -> Response {
             "results_ok": r.get::<_, i64>(10)?,
             "avg_agreement": r.get::<_, Option<f64>>(11)?,
             "has_image": r.get::<_, i64>(12)? != 0,
+            "auto_applied": r.get::<_, i64>(13)? != 0,
+            "last_model_id": r.get::<_, String>(14)?,
         }))
     });
     let list: Vec<Value> = match rows {
@@ -1712,5 +2275,48 @@ mod tests {
         assert!(ok);
         assert_eq!(f.doc_type, "Грамота");
         assert_eq!(f.date, "2025-05-12");
+    }
+
+    #[test]
+    fn merge_text_model_keeps_heuristic_fields_and_full_text() {
+        let text = "МБОУ «Школа № 12 г. Примерска»\nГРАМОТА\nНаграждается\nИван Петров, ученик ИП-22 группы\nза 1 место в школьной олимпиаде по математике\n12.05.2025";
+        let base = parse_fields(text);
+        let (ai, ok) = parse_llm_fields(
+            r#"{"recognized_text":"МБОУ «Школа № 12 г. Примерска»","doc_type":"Грамота","title":"Награждается","student_name":"Иван Петров","school":"Школа № 12 г.","group_name":"Примерска","level":"1","result":"1 место в школьной олимпиаде по математике","subject":"Математика","date":"2025-05-12","comment":"Награждается Иван Петров"}"#,
+        );
+        assert!(ok);
+        let f = merge_ocr_fields(&base, &ai, false);
+        assert_eq!(f.result, "1 место");
+        assert_eq!(f.group_name, "ИП-22");
+        assert_eq!(f.level, "Школьный");
+        assert_eq!(f.school, base.school);
+        assert_eq!(f.title, base.title);
+        assert_eq!(f.comment, "Награждается Иван Петров");
+        assert_eq!(f.recognized_text, text);
+    }
+
+    #[test]
+    fn vision_prompt_asks_for_layout_and_logo_without_ocr_text() {
+        let p = build_ocr_vision_prompt();
+        assert!(p.contains("логотип"));
+        assert!(p.contains("расположение"));
+        assert!(p.contains("печати"));
+        assert!(!p.contains("Текст OCR"));
+        assert!(OCR_SYSTEM_PROMPT.contains("логотип"));
+    }
+
+    #[test]
+    fn merge_vision_model_prefers_ai_but_cleans_level_and_title() {
+        let base = OcrFields::default();
+        let (ai, ok) = parse_llm_fields(
+            r#"{"doc_type":"Диплом","title":"Диплом","student_name":"Петров Пётр","level":"региональный","result":"2 место","recognized_text":"ДИПЛОМ II СТЕПЕНИ\nПетров Пётр"}"#,
+        );
+        assert!(ok);
+        let f = merge_ocr_fields(&base, &ai, true);
+        assert_eq!(f.doc_type, "Диплом");
+        assert_eq!(f.student_name, "Петров Пётр");
+        assert_eq!(f.level, "Региональный");
+        assert_eq!(f.title, "Диплом");
+        assert!(f.recognized_text.contains("Петров Пётр"));
     }
 }

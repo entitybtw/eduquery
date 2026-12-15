@@ -255,11 +255,51 @@ function studentExtras(d) {
   // Портфолио
   html += `<div class="sec"><div class="sec-t">Портфолио — ${d.portfolio_items.length}</div>`;
   if (d.portfolio_items.length) {
-    html += `<div class="rec-list list">` + d.portfolio_items.map((it) => `<div class="list-row">
+    html += `<div class="rec-list list">` + d.portfolio_items.map((it) => {
+      const det = it.details || {};
+      const img = det.image_url || det.photo || '';
+      const scanId = det.scan_id || null;
+      const thumb = img
+        ? `<img class="rec-thumb" src="${esc(img)}" alt="Фото документа" title="Открыть скан" ${scanId ? `onclick="openStudentDocument(${scanId})"` : ''}>`
+        : '';
+      return `<div class="list-row">${thumb}
       <span class="muted">${esc(day10(it.occurred_at))}</span>
       <span class="grow"><b>${esc(it.title)}</b>${it.comment ? `<span class="muted"> · ${esc(it.comment)}</span>` : ''}</span>
-      ${it.category ? `<span class="tag tag-a">${esc(it.category)}</span>` : ''}${it.level ? `<span class="tag">${esc(it.level)}</span>` : ''}${delBtn(it.id)}</div>`).join('') + '</div>';
+      ${it.category ? `<span class="tag tag-a">${esc(it.category)}</span>` : ''}${it.level ? `<span class="tag">${esc(it.level)}</span>` : ''}${delBtn(it.id)}</div>`;
+    }).join('') + '</div>';
   } else html += '<div class="muted">Записей нет.</div>';
+  html += '</div>';
+
+  // Галерея документов (фотографии сканов)
+  const docs = d.documents || [];
+  const canExportDocs = typeof can === 'function' && can('export');
+  html += `<div class="sec"><div class="sec-t" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+    <span>Документы и фото — ${docs.length}</span>
+    ${canExportDocs ? `<span style="display:flex;gap:6px;flex-wrap:wrap">
+      <button class="b b-sm" onclick="download('/api/v1/export/documents.csv?student_id=${d.summary.id}')">Документы (CSV)</button>
+      <button class="b b-sm" onclick="download('/api/v1/export/ocr-images.zip?student_id=${d.summary.id}')">Фото (ZIP)</button>
+    </span>` : ''}
+  </div>`;
+  if (docs.length) {
+    html += `<div class="doc-gallery">` + docs.map((doc) => {
+      const f = doc.fields || {};
+      const title = [f.doc_type, f.title].filter((x) => x && String(x).trim()).join(' · ') || doc.original_filename || 'Документ';
+      const tags = [
+        doc.auto_applied ? '<span class="tag tag-a">авто</span>' : '',
+        doc.applied ? '<span class="tag tag-ok">в портфолио</span>' : '',
+      ].filter(Boolean).join(' ');
+      return `<div class="doc-card">
+        <a class="doc-thumb" href="${esc(doc.image_url)}" target="_blank" rel="noopener" title="Открыть фото">
+          <img src="${esc(doc.image_url)}" alt="${esc(title)}" loading="lazy">
+        </a>
+        <div class="doc-meta">
+          <b title="${esc(title)}">${esc(title)}</b>
+          <div class="muted">${esc(fmtDate(doc.created_at))}${f.result ? ' · ' + esc(f.result) : ''}</div>
+          <div class="doc-tags">${tags}<button class="b b-sm" onclick="openStudentDocument(${doc.id})">Открыть в сканере</button></div>
+        </div>
+      </div>`;
+    }).join('') + '</div>';
+  } else html += '<div class="muted">Фотографий документов пока нет. Отсканируйте грамоту во вкладке «Сканировать».</div>';
   html += '</div>';
 
   // Поведение

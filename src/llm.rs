@@ -65,6 +65,19 @@ impl Default for GenParams {
 pub struct ChatMessage {
     pub role: String,
     pub content: String,
+    /// Изображения в виде data URL (для vision-моделей с mmproj).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<String>,
+}
+
+impl ChatMessage {
+    pub fn text(role: &str, content: impl Into<String>) -> Self {
+        Self {
+            role: role.to_string(),
+            content: content.into(),
+            images: Vec::new(),
+        }
+    }
 }
 
 /// Результат генерации.
@@ -84,6 +97,7 @@ pub struct GenOutput {
 struct Running {
     child: Child,
     model: PathBuf,
+    mmproj: Option<PathBuf>,
     n_ctx: u32,
     n_threads: i32,
     port: u16,
@@ -450,6 +464,13 @@ impl Engine {
             .map(|p| p.to_string_lossy().to_string())
     }
 
+    /// Найти проектор изображений рядом с файлом модели: `<id>.mmproj.gguf`.
+    pub fn mmproj_for(model: &Path) -> Option<PathBuf> {
+        let stem = model.file_stem()?.to_string_lossy();
+        let p = model.parent()?.join(format!("{stem}.mmproj.gguf"));
+        if p.exists() { Some(p) } else { None }
+    }
+
     /// Запустить (или перезапустить) llama-server под нужную модель.
     async fn ensure_running(
         &self,
@@ -458,8 +479,12 @@ impl Engine {
         n_ctx: u32,
         n_threads: i32,
     ) -> Result<u16> {
+        let mmproj = Self::mmproj_for(model);
         if let Some(r) = slot.as_mut() {
-            let same = r.model == model && r.n_ctx == n_ctx && r.n_threads == n_threads;
+            let same = r.model == model
+                && r.mmproj == mmproj
+                && r.n_ctx == n_ctx
+                && r.n_threads == n_threads;
             if same && matches!(r.child.try_wait(), Ok(None)) {
                 return Ok(r.port);
             }
@@ -491,6 +516,11 @@ impl Engine {
         if let Some(dir) = bin.parent() {
             cmd.env("LD_LIBRARY_PATH", dir).current_dir(dir);
         }
+        if let Some(ref mp) = mmproj {
+            cmd.arg("--mmproj").arg(mp);
+            cmd.args(["--image-max-tokens", "1024"]);
+            tracing::info!(mmproj = %mp.display(), "подключён проектор изображений");
+        }
         let mut child = cmd.spawn().context("не удалось запустить llama-server")?;
 
         // Ждём готовности модели (загрузка больших GGUF может занять минуты).
@@ -515,6 +545,7 @@ impl Engine {
         *slot = Some(Running {
             child,
             model: model.to_path_buf(),
+            mmproj,
             n_ctx,
             n_threads,
             port,
@@ -540,8 +571,30 @@ impl Engine {
         let mut slot = self.server.lock().await;
         let port = self.ensure_running(&mut slot, model_path, n_ctx, n_threads).await?;
 
+        let has_images = messages.iter().any(|m| !m.images.is_empty());
+        if has_images && slot.as_ref().and_then(|r| r.mmproj.as_ref()).is_none() {
+            bail!("модель не поддерживает изображения: рядом нет файла проектора .mmproj.gguf");
+        }
+        let wire_messages: Vec<serde_json::Value> = messages
+            .iter()
+            .map(|m| {
+                if m.images.is_empty() {
+                    serde_json::json!({"role": m.role, "content": m.content})
+                } else {
+                    let mut parts = vec![serde_json::json!({"type": "text", "text": m.content})];
+                    for url in &m.images {
+                        parts.push(serde_json::json!({
+                            "type": "image_url",
+                            "image_url": {"url": url}
+                        }));
+                    }
+                    serde_json::json!({"role": m.role, "content": parts})
+                }
+            })
+            .collect();
+
         let body = serde_json::json!({
-            "messages": messages,
+            "messages": wire_messages,
             "stream": true,
             "temperature": params.temperature,
             "top_p": params.top_p,

@@ -1,4 +1,4 @@
-/* Электронный Завуч (eduquery) — сканирование документов: OCR, поля, сравнение моделей. */
+/* Электронный Завуч (eduquery) — сканирование документов: OCR, vision-модели, портфолио. */
 'use strict';
 
 const ocr = {
@@ -7,13 +7,13 @@ const ocr = {
   match: null,
   pendingStudentId: null,
   models: [],
-  selectedModels: new Set(),
   results: [],
   currentScan: null,
   selectedResultId: null,
-  comparing: false,
+  analyzing: false,
   applying: false,
   previewUrl: null,
+  lastAnalyze: null,
 };
 
 const OCR_FIELD_ORDER = [
@@ -95,6 +95,7 @@ function fillOcrForm(f) {
 }
 
 function collectOcrFields() {
+  const aiText = ocrVal('ocrAiText');
   return {
     doc_type: ocrVal('ocrDocType'),
     category: ocrVal('ocrCategory'),
@@ -107,6 +108,7 @@ function collectOcrFields() {
     subject: ocrVal('ocrSubject'),
     date: ocrVal('ocrDate'),
     comment: ocrVal('ocrComment'),
+    recognized_text: aiText || ocrVal('ocrText'),
   };
 }
 
@@ -134,19 +136,62 @@ function applyOcrMatch(match) {
   }
 }
 
+function ocrSetStudentSelect(studentId) {
+  const sel = ocrEl('ocrStudent');
+  if (!sel || studentId == null) return;
+  if (Array.from(sel.options).some((o) => o.value === String(studentId))) {
+    sel.value = String(studentId);
+    ocr.pendingStudentId = null;
+  } else {
+    ocr.pendingStudentId = studentId;
+  }
+}
+
+function ocrShowSummary(html, kind = 'notice') {
+  const box = ocrEl('ocrAiSummary');
+  if (!box) return;
+  if (!html) { box.style.display = 'none'; box.innerHTML = ''; return; }
+  box.style.display = '';
+  box.className = kind;
+  box.innerHTML = html;
+}
+
+function ocrResetAi() {
+  ocrSetVal('ocrAiText', '');
+  ocrShowSummary('');
+  ocr.lastAnalyze = null;
+  const panel = ocrEl('ocrResultPanel');
+  if (panel) panel.style.display = 'none';
+  const tag = ocrEl('ocrResultTag');
+  if (tag) tag.textContent = '';
+}
+
 async function loadOcrStatus() {
   const box = ocrEl('ocrStatus');
   if (!box) return;
   try {
     const st = await api('/api/v1/ocr/status');
-    if (st.available) {
-      box.style.display = 'none';
-      box.textContent = '';
-    } else {
+    const vision = !!st.vision_available;
+    if (st.available && !vision) {
       box.style.display = '';
       box.className = 'notice';
+      box.textContent = 'Vision-модель не установлена: документ распознаётся только по частичному тексту OCR. ' +
+        'Скачайте vision-модель (например, Qwen2.5-VL 3B) в разделе «Модели», чтобы ИИ сам читал фотографию, ' +
+        'расположение блоков, логотипы и печати.';
+      return;
+    }
+    box.style.display = '';
+    box.className = 'notice';
+    if (!st.available && vision) {
+      box.textContent = 'OCR tesseract недоступен (' + (st.message || 'не установлен') +
+        '), но установлена vision-модель' + (st.vision_model ? ' «' + modelName(st.vision_model) + '»' : '') +
+        ': фотография будет распознана нейросетью.';
+    } else if (st.available && vision) {
+      box.textContent = 'Доступна vision-модель' + (st.vision_model ? ' «' + modelName(st.vision_model) + '»' : '') +
+        ': нейросеть сама читает фотографию, расположение блоков, логотипы и печати; OCR используется лишь как частичная подсказка.';
+    } else {
       box.textContent = 'Распознавание фотографий недоступно: ' + (st.message || 'tesseract не установлен') +
-        ' Можно вставить текст документа вручную в поле ниже и нажать «Разобрать текст».';
+        '. Можно вставить текст документа вручную в поле ниже и нажать «Разобрать текст».';
     }
   } catch (e) {
     box.style.display = '';
@@ -160,38 +205,27 @@ function loadOcr() {
   loadOcrStatus();
   loadOcrModels();
   loadOcrHistory();
-  loadOcrStats();
 }
 
 async function loadOcrModels() {
-  const box = ocrEl('ocrModels');
-  if (!box) return;
+  const sel = ocrEl('ocrModel');
+  if (!sel) return;
   try {
     const r = await api('/api/v1/models');
-    ocr.models = (r.files || []).map(pairOf);
-    const available = ocr.models.map((m) => m.id);
-    ocr.selectedModels = new Set([...ocr.selectedModels].filter((id) => available.includes(id)));
-    if (!ocr.selectedModels.size && available.length) {
-      available.slice(0, Math.min(3, available.length)).forEach((id) => ocr.selectedModels.add(id));
-    }
-    renderOcrModels();
+    const files = (r.files || []).map(pairOf);
+    const mmproj = new Set(r.mmproj || []);
+    ocr.models = files.map(({ id, size }) => ({ id, size, vision: mmproj.has(id) }));
+    const cur = sel.value;
+    const opts = ['<option value="">Авто: vision-модель (читает фото)</option>'];
+    const sorted = ocr.models.slice().sort((a, b) => Number(b.vision) - Number(a.vision));
+    sorted.forEach(({ id, size, vision }) => {
+      opts.push(`<option value="${esc(id)}">${esc(modelName(id))}${vision ? ' · vision (читает фото)' : ' · только текст OCR'} · ${esc(id)} · ${fmtBytes(size)}</option>`);
+    });
+    sel.innerHTML = opts.join('');
+    if (cur && ocr.models.some((m) => m.id === cur)) sel.value = cur;
   } catch (e) {
-    box.innerHTML = '<span class="muted">Не удалось загрузить установленные модели: ' + esc(e.message) + '</span>';
+    sel.innerHTML = '<option value="">Не удалось загрузить модели: ' + esc(e.message) + '</option>';
   }
-}
-
-function renderOcrModels() {
-  const box = ocrEl('ocrModels');
-  if (!box) return;
-  box.innerHTML = ocr.models.length ? ocr.models.map(({ id, size }) => `<label class="check">
-      <input type="checkbox" value="${esc(id)}" ${ocr.selectedModels.has(id) ? 'checked' : ''} onchange="ocrToggleModel(this.value, this.checked)">
-      <span><b>${esc(modelName(id))}</b> <span class="muted">${esc(id)} · ${fmtBytes(size)}</span></span>
-    </label>`).join('') : '<div class="muted">Нет установленных моделей. Скачайте их во вкладке «Модели» (полный режим).</div>';
-}
-
-function ocrToggleModel(id, checked) {
-  if (checked) ocr.selectedModels.add(id);
-  else ocr.selectedModels.delete(id);
 }
 
 function handleOcrFile(input) {
@@ -204,9 +238,18 @@ function handleOcrFile(input) {
   const wrap = ocrEl('ocrPreviewWrap');
   if (img) img.src = ocr.previewUrl;
   if (wrap) wrap.style.display = '';
+  ocrResetAi();
   const hint = ocrEl('ocrMatchHint');
   if (hint) { hint.style.color = ''; hint.textContent = 'Распознаю документ…'; }
   ocrRecognizeFile(file);
+}
+
+function ocrParseJsonResponse(r, raw) {
+  let data = null;
+  try { data = raw ? JSON.parse(raw) : null; } catch { data = { error: raw || ('HTTP ' + r.status) }; }
+  if (!r.ok) throw new Error((data && data.error) || ('HTTP ' + r.status));
+  if (data && data.error && Object.keys(data).length === 1) throw new Error(data.error);
+  return data || {};
 }
 
 async function ocrRecognizeFile(file) {
@@ -216,11 +259,7 @@ async function ocrRecognizeFile(file) {
   try {
     const r = await fetch('/api/v1/ocr/recognize', { method: 'POST', body: fd });
     if (r.status === 401) { showLogin(); throw new Error('сессия истекла'); }
-    const raw = await r.text();
-    let data = null;
-    try { data = raw ? JSON.parse(raw) : null; } catch { data = { error: raw || ('HTTP ' + r.status) }; }
-    if (!r.ok) throw new Error((data && data.error) || ('HTTP ' + r.status));
-    if (data && data.error && Object.keys(data).length === 1) throw new Error(data.error);
+    const data = ocrParseJsonResponse(r, await r.text());
 
     ocr.scanId = data.scan_id || null;
     ocr.parserFields = data.parser_fields || data.fields || null;
@@ -228,18 +267,35 @@ async function ocrRecognizeFile(file) {
     ocr.results = [];
     ocr.currentScan = null;
     ocr.selectedResultId = null;
+    ocrResetAi();
     ocrSetVal('ocrText', data.text || '');
     fillOcrForm(data.fields || {});
     renderOcrResults([], null);
     const msg = ocrEl('ocrApplyMsg');
     if (msg) { msg.textContent = ''; msg.className = 'output'; }
     applyOcrMatch(data.match);
-    if (data.match && hint) {
-      hint.textContent = 'Текст распознан. ' + hint.textContent;
-    } else if (!data.match && hint) {
-      hint.textContent = 'Текст распознан. ' + hint.textContent;
+    if (data.ocr_error) {
+      ocrShowSummary('OCR tesseract не сработал: ' + esc(data.ocr_error) +
+        '. Фотография будет распознана vision-моделью.', 'notice');
+    }
+    if (hint) {
+      const prefix = data.ocr_error
+        ? 'OCR недоступен. '
+        : (data.text ? 'OCR распознал текст частично. ' : 'Текст OCR не распознан. ');
+      hint.textContent = prefix + (hint.textContent || '');
     }
     loadOcrHistory();
+
+    if (!can('analyze')) {
+      if (hint) hint.textContent += ' Распознавание ИИ недоступно — нет права «Запросы к ИИ».';
+      return;
+    }
+    if (!ocr.models.length) {
+      ocrShowSummary('Установленных моделей нет — скачайте модель во вкладке «Модели», чтобы распознавать документ нейросетью.', 'notice');
+      if (hint) hint.textContent += ' Установите модель для распознавания ИИ.';
+      return;
+    }
+    await analyzeOcr({ auto: true });
   } catch (e) {
     if (hint) {
       hint.style.color = 'var(--bad)';
@@ -270,6 +326,110 @@ async function parseOcrText() {
   } catch (e) {
     if (hint) { hint.style.color = 'var(--bad)'; hint.textContent = 'Ошибка разбора: ' + e.message; }
     toast('Ошибка разбора: ' + e.message, 'err');
+  }
+}
+
+async function analyzeOcr(opts = {}) {
+  if (ocr.analyzing) return;
+  const auto = !!opts.auto;
+  const text = ocrVal('ocrText');
+  if (!ocr.scanId && !text) {
+    toast('Сфотографируйте документ, вставьте текст или откройте скан', 'err');
+    return;
+  }
+  if (!ocr.scanId && !text) return;
+  if (state.engine && !state.engine.installed) {
+    toast('Сначала установите движок llama.cpp', 'err');
+    if (can('models')) openSetup();
+    return;
+  }
+  ocr.analyzing = true;
+  const btn = document.querySelector('#p-ocr button[onclick="analyzeOcr()"]');
+  if (btn) btn.disabled = true;
+  const hint = ocrEl('ocrMatchHint');
+  if (hint) { hint.style.color = ''; hint.textContent = 'Модель распознаёт документ…'; }
+  ocrShowSummary('<div class="busy"><div class="spin"></div>Модель читает документ и определяет тип…</div>', 'notice');
+  const panel = ocrEl('ocrResultPanel');
+  if (panel) panel.style.display = '';
+  const tag = ocrEl('ocrResultTag');
+  if (tag) tag.innerHTML = '<span class="tag tag-w">выполняется…</span>';
+
+  try {
+    const body = {
+      model_id: ocrVal('ocrModel') || undefined,
+      auto_apply: !!(ocrEl('ocrAutoApply') && ocrEl('ocrAutoApply').checked),
+      update_school: !!(ocrEl('ocrUpdateSchool') && ocrEl('ocrUpdateSchool').checked),
+    };
+    if (ocr.scanId) body.scan_id = ocr.scanId;
+    if (text) body.text = text;
+
+    const r = await api('/api/v1/ocr/analyze', { method: 'POST', body });
+    ocr.lastAnalyze = r;
+    if (r.scan_id) ocr.scanId = r.scan_id;
+    ocr.parserFields = r.parser_fields || null;
+    ocr.match = r.match || null;
+    fillOcrForm(r.fields || {});
+    if (r.text != null) ocrSetVal('ocrText', r.text);
+    ocrSetVal('ocrAiText', r.recognized_text || r.text || '');
+
+    const how = r.used_vision ? 'по фотографии (расположение, логотипы, печати)' : 'по частичному тексту OCR';
+    const f = r.fields || {};
+    const type = f.doc_type ? ' · ' + esc(f.doc_type) : '';
+    let summary = `<b>${esc(r.model_name || r.model_id || 'Модель')}</b> распознала документ ${how}${type}.`;
+    if (r.auto_applied && r.student_name) {
+      summary += `<br><span style="color:var(--ok)">Добавлено в портфолио: ${esc(r.student_name)}` +
+        (r.applied_activity_id ? ` (запись #${r.applied_activity_id})` : '') + '.</span>';
+    } else if (r.applied && r.student_name) {
+      summary += `<br><span style="color:var(--ok)">Запись в портфолио уже есть: ${esc(r.student_name)}` +
+        (r.applied_activity_id ? ` (#${r.applied_activity_id})` : '') + '.</span>';
+    } else if (r.apply_error) {
+      summary += `<br><span style="color:var(--bad)">Не удалось добавить автоматически: ${esc(r.apply_error)}. Проверьте данные и ученика.</span>`;
+    } else if (r.student_name) {
+      summary += `<br>Ученик: <b>${esc(r.student_name)}</b>. Проверьте поля и нажмите «Добавить в портфолио».`;
+    } else {
+      summary += '<br>Ученик не определён автоматически — выберите его в списке и проверьте поля.';
+    }
+    ocrShowSummary(summary, r.auto_applied ? 'notice notice-ok' : 'notice');
+
+    applyOcrMatch(r.match);
+    if (r.student_id != null) ocrSetStudentSelect(r.student_id);
+    if (hint) {
+      hint.style.color = '';
+      hint.textContent = r.used_vision
+        ? 'Документ распознан по фотографии.'
+        : 'Документ распознан по частичному тексту OCR.';
+    }
+
+    if (r.scan_id) {
+      try {
+        const d = await api('/api/v1/ocr/scans/' + r.scan_id);
+        const scan = d.scan || d;
+        ocr.currentScan = scan;
+        ocr.results = d.results || [];
+        if (scan.fields) fillOcrForm(scan.fields);
+        if (scan.ocr_text) ocrSetVal('ocrText', scan.ocr_text);
+        const aiText = (scan.fields && scan.fields.recognized_text) || r.recognized_text || r.text || '';
+        if (aiText) ocrSetVal('ocrAiText', aiText);
+        ocrSetStudentSelect(scan.student_id != null ? scan.student_id : r.student_id);
+      } catch { /* панель результата останется с текущими данными */ }
+    }
+    if (tag) {
+      tag.innerHTML = `<span class="tag ${r.used_vision ? 'tag-a' : ''}">${esc(r.model_name || r.model_id || '')} · ${r.used_vision ? 'vision' : 'текст OCR'}</span>`;
+    }
+    renderOcrResults(ocr.results, ocr.currentScan);
+
+    toast(r.auto_applied ? 'Документ добавлен в портфолио' : 'Документ распознан', 'ok');
+    await loadOcrHistory();
+    if (r.auto_applied || r.applied) loadStudents();
+  } catch (e) {
+    if (hint) { hint.style.color = 'var(--bad)'; hint.textContent = 'Ошибка распознавания ИИ: ' + e.message; }
+    ocrShowSummary('<span style="color:var(--bad)">Не удалось распознать документ моделью: ' + esc(e.message) + '</span>', 'notice');
+    if (tag) tag.innerHTML = '<span class="tag tag-r">ошибка</span>';
+    if (!auto) toast('Ошибка ИИ: ' + e.message, 'err');
+    else toast('ИИ: ' + e.message, 'err');
+  } finally {
+    ocr.analyzing = false;
+    if (btn) btn.disabled = false;
   }
 }
 
@@ -305,7 +465,15 @@ async function applyOcr() {
       ocr.selectedResultId = null;
       renderOcrResults(ocr.results, ocr.currentScan);
     }
-    await Promise.all([loadOcrHistory(), loadOcrStats(), loadStudents()]);
+    await Promise.all([loadOcrHistory(), loadStudents()]);
+    if (ocr.scanId) {
+      try {
+        const d = await api('/api/v1/ocr/scans/' + ocr.scanId);
+        ocr.currentScan = d.scan || ocr.currentScan;
+        ocr.results = d.results || ocr.results;
+        renderOcrResults(ocr.results, ocr.currentScan);
+      } catch { /* игнорируем */ }
+    }
   } catch (e) {
     if (msg) { msg.className = 'output'; msg.innerHTML = '<span style="color:var(--bad)">' + esc(e.message) + '</span>'; }
     toast('Ошибка: ' + e.message, 'err');
@@ -325,8 +493,14 @@ function resultStatusTag(status) {
 function renderOcrResults(results, scan) {
   const box = ocrEl('ocrResults');
   if (!box) return;
+  const panel = ocrEl('ocrResultPanel');
   results = results || [];
-  if (!results.length) { box.innerHTML = ''; return; }
+  if (!results.length) {
+    box.innerHTML = '';
+    if (panel && !ocr.analyzing) panel.style.display = 'none';
+    return;
+  }
+  if (panel) panel.style.display = '';
   const canRate = typeof can === 'function' && can('import');
   box.innerHTML = results.map((r) => {
     const fields = r.fields || {};
@@ -339,10 +513,13 @@ function renderOcrResults(results, scan) {
         `<button class="star ${n <= (r.rating || 0) ? 'on' : ''}" title="${n} из 5" onclick="rateOcrResult(${r.id}, ${n})">★</button>`).join('') +
         (r.rating ? `<button class="b b-sm" style="margin-left:6px" onclick="rateOcrResult(${r.id}, 0)">Сбросить</button>` : '')
       : `<span class="bm-static-stars">${'★'.repeat(r.rating || 0)}${'☆'.repeat(5 - (r.rating || 0))}</span>`;
+    const recognized = fields.recognized_text && String(fields.recognized_text).trim()
+      ? `<div class="ocr-recognized"><div class="muted" style="margin-bottom:4px">Распознанный текст</div><div class="ocr-recognized-text">${esc(fields.recognized_text)}</div></div>`
+      : '';
     const body = r.status === 'ok'
-      ? (rows
+      ? (recognized + (rows
           ? `<dl class="kv ocr-fields">${rows}</dl>`
-          : '<div class="muted">Модель не заполнила ни одного поля.</div>')
+          : (recognized ? '' : '<div class="muted">Модель не заполнила ни одного поля.</div>')))
       : r.status === 'error'
         ? `<div class="bm-error">${esc(r.error || 'ошибка генерации')}</div>`
         : `<div class="muted" style="padding:8px 0">${r.status === 'running' ? 'Модель обрабатывает документ…' : 'Ожидает очереди.'}</div>`;
@@ -351,6 +528,7 @@ function renderOcrResults(results, scan) {
         <div><b>${esc(r.model_name)}</b><div class="muted mono">${esc(r.model_id)}</div></div>
         <div class="ocr-tags">
           ${resultStatusTag(r.status)}
+          ${r.used_vision ? '<span class="tag tag-a">vision по фото</span>' : '<span class="tag">по тексту OCR</span>'}
           ${r.parse_ok ? '<span class="tag tag-ok">JSON ок</span>' : (r.status === 'ok' ? '<span class="tag tag-w">JSON не разобран</span>' : '')}
           ${r.loop_detected ? '<span class="tag tag-w">зацикливание</span>' : ''}
           ${r.used ? '<span class="tag tag-a">использовано</span>' : ''}
@@ -376,6 +554,7 @@ function applyOcrResult(id) {
   const r = (ocr.results || []).find((x) => x.id === id);
   if (!r) return;
   fillOcrForm(r.fields || {});
+  if (r.fields && r.fields.recognized_text) ocrSetVal('ocrAiText', r.fields.recognized_text);
   ocr.selectedResultId = id;
   renderOcrResults(ocr.results, ocr.currentScan);
   const hint = ocrEl('ocrMatchHint');
@@ -402,50 +581,6 @@ async function rateOcrResult(id, rating) {
   }
 }
 
-async function compareOcrModels() {
-  if (ocr.comparing) return;
-  const text = ocrVal('ocrText');
-  if (!text) { toast('Сначала распознайте документ или вставьте текст', 'err'); return; }
-  const ids = [...ocr.selectedModels];
-  if (!ids.length) { toast('Выберите хотя бы одну модель', 'err'); return; }
-  if (state.engine && !state.engine.installed) {
-    toast('Сначала установите движок llama.cpp', 'err');
-    if (can('models')) openSetup();
-    return;
-  }
-  ocr.comparing = true;
-  const tag = ocrEl('ocrCompareTag');
-  if (tag) tag.innerHTML = '<span class="tag tag-w">выполняется…</span>';
-  const msg = ocrEl('ocrCompareMsg');
-  if (msg) { msg.className = 'output'; busy(msg, 'Модели извлекают поля из документа…'); }
-  const btn = document.querySelector('#p-ocr button[onclick="compareOcrModels()"]');
-  if (btn) btn.disabled = true;
-  try {
-    const body = { text, model_ids: ids };
-    if (ocr.scanId) body.scan_id = ocr.scanId;
-    const r = await api('/api/v1/ocr/compare', { method: 'POST', body });
-    const scan = r.scan || null;
-    const results = r.results || [];
-    if (scan && scan.id) { ocr.scanId = scan.id; ocr.currentScan = scan; }
-    ocr.results = results;
-    renderOcrResults(results, scan);
-    if (msg) {
-      const ok = results.filter((x) => x.status === 'ok').length;
-      msg.innerHTML = `<span style="color:var(--ok)">Сравнение завершено: ${ok} из ${results.length} моделей вернули результат. Результаты сохранены в базе.</span>`;
-    }
-    if (tag) tag.innerHTML = '';
-    loadOcrHistory();
-    loadOcrStats();
-  } catch (e) {
-    if (msg) { msg.className = 'output'; msg.innerHTML = '<span style="color:var(--bad)">' + esc(e.message) + '</span>'; }
-    if (tag) tag.innerHTML = '';
-    toast('Ошибка сравнения: ' + e.message, 'err');
-  } finally {
-    ocr.comparing = false;
-    if (btn) btn.disabled = false;
-  }
-}
-
 async function loadOcrHistory() {
   const box = ocrEl('ocrHistory');
   if (!box) return;
@@ -459,22 +594,21 @@ async function loadOcrHistory() {
     const canDelete = typeof can === 'function' && can('import');
     box.innerHTML = `<div class="table-wrap"><table>
       <thead><tr>
-        <th>Дата</th><th>Документ</th><th>Ученик</th><th>Статус</th>
-        <th class="num">Модели</th><th class="num">Согласие</th><th></th>
+        <th>Дата</th><th>Документ</th><th>Ученик</th><th>Модель</th><th>Статус</th><th></th>
       </tr></thead><tbody>` + scans.map((s) => {
         const f = s.fields || {};
         const doc = [f.doc_type, f.title].filter((x) => x && String(x).trim()).join(' · ') || s.original_filename || 'Без названия';
         const student = s.student_name || f.student_name || '—';
         const status = s.applied
-          ? '<span class="tag tag-ok">в портфолио</span>'
+          ? `<span class="tag tag-ok">в портфолио</span>${s.auto_applied ? ' <span class="tag tag-a">авто</span>' : ''}`
           : `<span class="tag">${esc(s.status === 'recognized' ? 'распознан' : s.status)}</span>`;
+        const model = s.last_model_id ? esc(modelName(s.last_model_id)) : '—';
         return `<tr>
           <td class="muted" style="white-space:nowrap">${esc(fmtDate(s.created_at))}</td>
           <td><b>${esc(doc)}</b>${s.original_filename ? `<div class="muted">${esc(s.original_filename)}</div>` : ''}</td>
           <td>${esc(student)}</td>
+          <td class="muted">${model}</td>
           <td>${status}</td>
-          <td class="num">${s.results_total ? `${s.results_ok}/${s.results_total}` : '—'}</td>
-          <td class="num">${ocrPct(s.avg_agreement)}</td>
           <td style="text-align:right;white-space:nowrap">
             <button class="b b-sm" onclick="openOcrScan(${s.id})">Открыть</button>
             ${canDelete ? `<button class="b b-sm b-r" onclick="deleteOcrScan(${s.id})">Удалить</button>` : ''}
@@ -497,7 +631,10 @@ async function openOcrScan(id) {
     ocr.parserFields = scan.parser_fields || null;
     ocr.match = null;
     ocrSetVal('ocrText', scan.ocr_text || '');
+    const aiText = (scan.fields && scan.fields.recognized_text) || scan.ocr_text || '';
+    ocrSetVal('ocrAiText', aiText);
     fillOcrForm(scan.fields || {});
+    ocrShowSummary('');
 
     const img = ocrEl('ocrPreview');
     const wrap = ocrEl('ocrPreviewWrap');
@@ -510,17 +647,7 @@ async function openOcrScan(id) {
       if (img) img.removeAttribute('src');
     }
 
-    const sel = ocrEl('ocrStudent');
-    if (sel) {
-      if (scan.student_id != null && Array.from(sel.options).some((o) => o.value === String(scan.student_id))) {
-        sel.value = String(scan.student_id);
-        ocr.pendingStudentId = null;
-      } else if (scan.student_id != null) {
-        ocr.pendingStudentId = scan.student_id;
-      } else {
-        sel.value = '';
-      }
-    }
+    ocrSetStudentSelect(scan.student_id);
     const used = results.find((x) => x.used);
     ocr.selectedResultId = used ? used.id : null;
     const hint = ocrEl('ocrMatchHint');
@@ -532,7 +659,19 @@ async function openOcrScan(id) {
     }
     const msg = ocrEl('ocrApplyMsg');
     if (msg) { msg.textContent = ''; msg.className = 'output'; }
+    const last = results.slice().reverse().find((x) => x.status === 'ok') || results[results.length - 1];
+    const tag = ocrEl('ocrResultTag');
+    if (tag) {
+      tag.innerHTML = last
+        ? `<span class="tag ${last.used_vision ? 'tag-a' : ''}">${esc(last.model_name)} · ${last.used_vision ? 'vision' : 'текст OCR'}</span>`
+        : '';
+    }
     renderOcrResults(results, scan);
+    if (scan.applied && scan.student_name) {
+      ocrShowSummary(`Документ добавлен в портфолио: <b>${esc(scan.student_name)}</b>` +
+        (scan.applied_activity_id ? ` (запись #${scan.applied_activity_id})` : '') +
+        (scan.auto_applied ? '. Добавлено автоматически после распознавания.' : '.'), 'notice notice-ok');
+    }
     const pane = ocrEl('p-ocr');
     if (pane && pane.scrollIntoView) pane.scrollIntoView({ behavior: 'smooth', block: 'start' });
   } catch (e) {
@@ -541,7 +680,7 @@ async function openOcrScan(id) {
 }
 
 async function deleteOcrScan(id) {
-  if (!confirm('Удалить скан и все результаты сравнения моделей по нему?')) return;
+  if (!confirm('Удалить скан и все результаты распознавания моделей по нему?')) return;
   try {
     await api('/api/v1/ocr/scans/' + id, { method: 'DELETE' });
     toast('Скан удалён', 'ok');
@@ -550,9 +689,10 @@ async function deleteOcrScan(id) {
       ocr.currentScan = null;
       ocr.results = [];
       ocr.selectedResultId = null;
+      ocrResetAi();
       renderOcrResults([], null);
     }
-    await Promise.all([loadOcrHistory(), loadOcrStats()]);
+    await loadOcrHistory();
   } catch (e) {
     toast('Ошибка: ' + e.message, 'err');
   }
@@ -565,7 +705,7 @@ async function loadOcrStats() {
     const r = await api('/api/v1/ocr/model-stats');
     const list = r.models || [];
     if (!list.length) {
-      box.innerHTML = '<div class="empty">Сравнений моделей пока не было.</div>';
+      box.innerHTML = '<div class="empty">Распознаваний документов моделями пока не было.</div>';
       return;
     }
     box.innerHTML = `<div class="table-wrap"><table>

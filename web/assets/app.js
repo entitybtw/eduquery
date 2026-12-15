@@ -232,7 +232,10 @@ function tab(name) {
   if (name === 'analyze') { loadStudents(); syncStudentSelects(); }
   if (name === 'benchmarks') { loadStudents(); loadBench(); }
   if (name === 'models') { loadModels(); loadEngine(); }
-  if (name === 'settings') loadParams();
+  if (name === 'settings') {
+    loadParams();
+    if (can('models')) { loadUsageStats(); loadOcrStats(); }
+  }
   if (name === 'users') loadUsers();
 }
 
@@ -606,6 +609,16 @@ function closeStudent() {
   $('mStudent').classList.remove('on');
 }
 
+function openStudentDocument(scanId) {
+  if (typeof tabAllowed === 'function' && tabAllowed('ocr')) {
+    closeStudent();
+    tab('ocr');
+    if (typeof openOcrScan === 'function') openOcrScan(scanId);
+  } else {
+    window.open('/api/v1/ocr/scans/' + scanId + '/image', '_blank', 'noopener');
+  }
+}
+
 // ─────────────────────────────── Профиль ученика ───────────────────────────────
 
 let profileStudentId = null;
@@ -802,6 +815,145 @@ function exportStudents() {
   download(`/api/v1/export/students.csv?q=${q}&group=${g}&sort=${s}`);
 }
 
+function documentFilterQuery(useFilters) {
+  if (!useFilters) return '';
+  const q = encodeURIComponent(($('qStudents') && $('qStudents').value) || '');
+  const g = encodeURIComponent(($('fGroup') && $('fGroup').value) || '');
+  return `?q=${q}&group=${g}`;
+}
+
+function exportDocuments(useFilters) {
+  download('/api/v1/export/documents.csv' + documentFilterQuery(useFilters));
+}
+
+function exportOcrImages(useFilters) {
+  download('/api/v1/export/ocr-images.zip' + documentFilterQuery(useFilters));
+}
+
+// ─────────────────────────────── Статистика моделей ───────────────────────────────
+
+const USAGE_SOURCE_LABELS = {
+  generate: 'Генерация',
+  benchmark: 'Бенчмарк',
+  ocr_scan: 'Распознавание документа',
+  ocr_compare: 'Сравнение OCR',
+  student: 'Разбор ученика',
+  compare: 'Сравнение учеников',
+  overview: 'Обзор',
+  ask: 'Вопрос по ученику',
+  characteristic: 'Характеристика',
+};
+
+function usageSourceLabel(s) {
+  return USAGE_SOURCE_LABELS[s] || s || '—';
+}
+
+function usageDuration(ms) {
+  if (ms == null || Number.isNaN(+ms)) return '—';
+  const v = +ms;
+  if (v >= 60000) return (Math.round((v / 60000) * 10) / 10).toString().replace('.', ',') + ' мин';
+  return (Math.round((v / 1000) * 10) / 10).toString().replace('.', ',') + ' с';
+}
+
+function usageNum(v, digits = 1) {
+  if (v == null || Number.isNaN(+v)) return '—';
+  const p = 10 ** digits;
+  return (Math.round(+v * p) / p).toString().replace('.', ',');
+}
+
+function usageTokens(row) {
+  const p = Number(row.prompt_tokens) || 0;
+  const c = Number(row.completion_tokens) || 0;
+  return `${p} / ${c}`;
+}
+
+async function loadUsageStats() {
+  const box = $('usageStats');
+  if (!box) return;
+  box.innerHTML = '<div class="muted">Загружаю статистику…</div>';
+  try {
+    const r = await api('/api/v1/usage/stats');
+    const o = r.overall || {};
+    if (!o.calls) {
+      box.innerHTML = '<div class="empty">Обращений к моделям пока не было. Статистика появится автоматически после первого запроса.</div>';
+      return;
+    }
+    let html = `<div class="cards">
+      <div class="card"><div class="k">Всего вызовов</div><div class="v">${o.calls}</div><div class="s">успешно: ${o.ok}, ошибок: ${o.errors}</div></div>
+      <div class="card"><div class="k">Токены</div><div class="v">${o.total_tokens}</div><div class="s">запрос: ${o.prompt_tokens}, ответ: ${o.completion_tokens}</div></div>
+      <div class="card"><div class="k">Средняя скорость</div><div class="v">${usageNum(o.avg_tps)}</div><div class="s">ток/с</div></div>
+      <div class="card"><div class="k">Среднее время</div><div class="v">${usageDuration(o.avg_duration_ms)}</div><div class="s">на вызов</div></div>
+      <div class="card"><div class="k">Зацикливания</div><div class="v">${o.loops || 0}</div><div class="s">прерванные повторы</div></div>
+      <div class="card"><div class="k">Последний вызов</div><div class="v" style="font-size:15px">${esc(fmtDate(o.last_at))}</div><div class="s">по всем моделям</div></div>
+    </div>`;
+
+    const table = (rows, cols, rowFn) => `<div class="table-wrap"><table><thead><tr>${cols.map(([title, cls]) => `<th${cls ? ` class="${cls}"` : ''}>${title}</th>`).join('')}</tr></thead><tbody>` +
+      rows.map(rowFn).join('') + '</tbody></table></div>';
+
+    html += '<div class="sec"><div class="sec-t">По моделям</div>';
+    html += (r.by_model || []).length ? table(r.by_model, [
+      ['Модель', ''], ['Вызовов', 'num'], ['Успешно', 'num'], ['Ошибок', 'num'],
+      ['Токены (запрос / ответ)', 'num'], ['Ток/с', 'num'], ['Среднее время', 'num'],
+      ['Циклы', 'num'], ['Последний раз', ''],
+    ], (m) => `<tr>
+      <td><b>${esc(m.model_name || m.model_id)}</b><div class="muted mono">${esc(m.model_id)}</div></td>
+      <td class="num">${m.calls}</td><td class="num">${m.ok}</td><td class="num">${m.errors}</td>
+      <td class="num">${usageTokens(m)}</td>
+      <td class="num">${usageNum(m.avg_tps)}</td>
+      <td class="num">${usageDuration(m.avg_duration_ms)}</td>
+      <td class="num">${m.loops || 0}</td>
+      <td class="muted" style="white-space:nowrap">${esc(fmtDate(m.last_at))}</td></tr>`) : '<div class="empty">Нет данных.</div>';
+    html += '</div>';
+
+    html += '<div class="sec"><div class="sec-t">По источникам</div>';
+    html += (r.by_source || []).length ? table(r.by_source, [
+      ['Источник', ''], ['Вызовов', 'num'], ['Успешно', 'num'], ['Ошибок', 'num'],
+      ['Токены (запрос / ответ)', 'num'], ['Ток/с', 'num'], ['Среднее время', 'num'],
+      ['Циклы', 'num'], ['Последний раз', ''],
+    ], (s) => `<tr>
+      <td><b>${esc(usageSourceLabel(s.source))}</b><div class="muted mono">${esc(s.source)}</div></td>
+      <td class="num">${s.calls}</td><td class="num">${s.ok}</td><td class="num">${s.errors}</td>
+      <td class="num">${usageTokens(s)}</td>
+      <td class="num">${usageNum(s.avg_tps)}</td>
+      <td class="num">${usageDuration(s.avg_duration_ms)}</td>
+      <td class="num">${s.loops || 0}</td>
+      <td class="muted" style="white-space:nowrap">${esc(fmtDate(s.last_at))}</td></tr>`) : '<div class="empty">Нет данных.</div>';
+    html += '</div>';
+
+    html += '<div class="sec"><div class="sec-t">Модель × источник</div>';
+    html += (r.by_pair || []).length ? table(r.by_pair, [
+      ['Модель', ''], ['Источник', ''], ['Вызовов', 'num'], ['Ошибок', 'num'],
+      ['Токены (запрос / ответ)', 'num'], ['Ток/с', 'num'], ['Время', 'num'], ['Циклы', 'num'],
+    ], (p) => `<tr>
+      <td>${esc(p.model_name || p.model_id)}<div class="muted mono">${esc(p.model_id)}</div></td>
+      <td>${esc(usageSourceLabel(p.source))}<div class="muted mono">${esc(p.source)}</div></td>
+      <td class="num">${p.calls}</td><td class="num">${p.errors}</td>
+      <td class="num">${usageTokens(p)}</td>
+      <td class="num">${usageNum(p.avg_tps)}</td>
+      <td class="num">${usageDuration(p.avg_duration_ms)}</td>
+      <td class="num">${p.loops || 0}</td></tr>`) : '<div class="empty">Нет данных.</div>';
+    html += '</div>';
+
+    html += '<div class="sec"><div class="sec-t">Последние вызовы</div>';
+    html += (r.recent || []).length ? table(r.recent, [
+      ['Время', ''], ['Модель', ''], ['Источник', ''], ['Токены (запрос / ответ)', 'num'],
+      ['Ток/с', 'num'], ['Время', 'num'], ['Статус', ''],
+    ], (x) => `<tr>
+      <td class="muted" style="white-space:nowrap">${esc(fmtDate(x.created_at))}</td>
+      <td>${esc(x.model_name || x.model_id)}<div class="muted mono">${esc(x.model_id)}</div></td>
+      <td>${esc(usageSourceLabel(x.source))}<div class="muted mono">${esc(x.source)}</div></td>
+      <td class="num">${usageTokens(x)}</td>
+      <td class="num">${usageNum(x.tokens_per_sec)}</td>
+      <td class="num">${usageDuration(x.duration_ms)}</td>
+      <td>${x.ok ? '<span class="tag tag-ok">успешно</span>' : `<span class="tag tag-r">ошибка</span>${x.error ? `<div class="muted">${esc(x.error)}</div>` : ''}`}${x.loop_detected ? ' <span class="tag tag-w">цикл</span>' : ''}</td></tr>`) : '<div class="empty">Нет данных.</div>';
+    html += '</div>';
+
+    box.innerHTML = html;
+  } catch (e) {
+    box.innerHTML = '<div class="empty">Не удалось загрузить статистику: ' + esc(e.message) + '</div>';
+  }
+}
+
 // ─────────────────────────────── Модели ───────────────────────────────
 
 function pairOf(x) {
@@ -823,6 +975,8 @@ async function loadModels() {
     state.models = r.models || [];
     state.activeModel = r.active || '';
     const files = (r.files || []).map(pairOf);
+    const mmproj = new Set(r.mmproj || []);
+    state.mmproj = mmproj;
     const partials = (r.partials || []).map(pairOf);
     const dl = r.downloads || [];
     state.files = files;
@@ -837,15 +991,17 @@ async function loadModels() {
       const part = partials.find((p) => p.id === c.id);
       const running = runningOf(c.id);
       const isActive = active === c.id;
-      const partPct = part && c.size_approx ? Math.min(99, Math.round((part.size / c.size_approx) * 100)) : 0;
+      const totalSize = c.total_size_approx || c.size_approx;
+      const partPct = part && totalSize ? Math.min(99, Math.round((part.size / totalSize) * 100)) : 0;
       return `<div class="list-row">
         <div class="grow">
           <b>${esc(c.name)}</b> <span class="tag">${esc(c.params)}</span>
+          ${c.vision ? '<span class="tag tag-a">vision</span>' : ''}
           ${c.recommended ? '<span class="tag tag-a">рекомендуется</span>' : ''}
           ${isActive ? '<span class="tag tag-ok">активна</span>' : ''}
           ${part && !file ? `<span class="tag tag-w">недокачано ${partPct}%</span>` : ''}
           <div class="muted" style="margin-top:3px">${esc(c.description)}</div>
-          <div class="muted" style="margin-top:2px">${fmtBytes(c.size_approx)} · нужно RAM: ${c.min_ram_mb} МБ</div>
+          <div class="muted" style="margin-top:2px">${fmtBytes(totalSize)}${c.vision && c.mmproj_size_approx ? ` (модель ${fmtBytes(c.size_approx)} + проектор ${fmtBytes(c.mmproj_size_approx)})` : ''} · нужно RAM: ${c.min_ram_mb} МБ</div>
         </div>
         <div style="text-align:right;white-space:nowrap">
           ${!manage
@@ -864,16 +1020,23 @@ async function loadModels() {
       </div>`;
     }).join('') : '<div class="empty">Каталог недоступен. Нажмите «Обновить» или проверьте подключение к сети.</div>';
 
-    const installedRows = files.map(({ id, size }) => `<div class="list-row">
+    const installedRows = files.map(({ id, size }) => {
+      const cat = state.catalog.find((x) => x.id === id);
+      const vision = cat && cat.vision;
+      const hasProj = mmproj.has(id);
+      return `<div class="list-row">
         <div class="grow"><b>${esc(modelName(id))}</b>
-        <div class="muted mono">${esc(id)} · ${fmtBytes(size)}</div></div>
+        ${vision ? '<span class="tag tag-a">vision</span>' : ''}
+        ${vision && !hasProj ? '<span class="tag tag-w">нет проектора</span>' : ''}
+        <div class="muted mono">${esc(id)} · ${fmtBytes(size)}${hasProj ? ' + проектор' : ''}</div></div>
         <div style="white-space:nowrap">
           ${manage
             ? (active === id ? '<span class="tag tag-ok">активна</span>' : `<button class="b b-sm b-g" onclick="activateModel('${esc(id)}')">Активировать</button>`)
               + `<button class="b b-sm b-r" onclick="deleteModel('${esc(id)}')">Удалить</button>`
             : (active === id ? '<span class="tag tag-ok">активна</span>' : '')}
         </div>
-      </div>`);
+      </div>`;
+    });
     const partialRows = partials.filter((p) => !files.some((f) => f.id === p.id)).map(({ id, size }) => `<div class="list-row">
         <div class="grow"><b>${esc(modelName(id))}</b>
         <div class="muted mono">${esc(id)} · недокачано ${fmtBytes(size)}</div></div>
@@ -894,7 +1057,8 @@ async function loadModels() {
       $('dlStatus').className = 'output';
       $('dlStatus').innerHTML = dl.map((d) => {
         const pctv = d.total ? Math.round((d.received / d.total) * 100) : 0;
-        const stateTag = d.status === 'running' ? 'скачивается'
+        const stateTag = d.status === 'running'
+          ? (d.phase === 'mmproj' ? 'скачивается проектор' : 'скачивается')
           : d.status === 'done' ? 'готово'
           : d.status === 'error' ? 'ошибка'
           : d.status === 'cancelled' ? 'остановлено'
@@ -1931,7 +2095,7 @@ const PERM_LABELS = {
   view: 'Просмотр данных',
   analyze: 'Запросы к ИИ',
   import: 'Импорт таблиц',
-  export: 'Скачивание таблиц',
+  export: 'Скачивание таблиц и фото',
   models: 'Модели, движок, параметры',
   users: 'Управление пользователями',
 };

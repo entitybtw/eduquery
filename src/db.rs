@@ -194,7 +194,7 @@ impl Db {
             );
             CREATE INDEX IF NOT EXISTS idx_scv_column ON student_custom_values(column_id);
 
-            -- OCR-сканы документов и сравнение моделей на одном скане.
+            -- OCR-сканы документов и результаты распознавания моделью.
             CREATE TABLE IF NOT EXISTS ocr_scans (
                 id                 INTEGER PRIMARY KEY AUTOINCREMENT,
                 created_at         TEXT NOT NULL DEFAULT (datetime('now')),
@@ -209,6 +209,8 @@ impl Db {
                 student_id         INTEGER,
                 applied            INTEGER NOT NULL DEFAULT 0,
                 applied_activity_id INTEGER,
+                auto_applied       INTEGER NOT NULL DEFAULT 0,
+                last_model_id      TEXT NOT NULL DEFAULT '',
                 status             TEXT NOT NULL DEFAULT 'recognized',
                 error              TEXT NOT NULL DEFAULT ''
             );
@@ -233,6 +235,7 @@ impl Db {
                 duration_ms       INTEGER NOT NULL DEFAULT 0,
                 loop_detected     INTEGER NOT NULL DEFAULT 0,
                 used              INTEGER NOT NULL DEFAULT 0,
+                used_vision       INTEGER NOT NULL DEFAULT 0,
                 rating            INTEGER NOT NULL DEFAULT 0
             );
             CREATE INDEX IF NOT EXISTS idx_ocr_results_scan  ON ocr_model_results(scan_id);
@@ -289,6 +292,31 @@ impl Db {
         ] {
             if !have_students.iter().any(|c| c == name) {
                 conn.execute(&format!("ALTER TABLE students ADD COLUMN {name} {ddl}"), [])?;
+            }
+        }
+        drop(have_students);
+        let have_scans: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(ocr_scans)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for (name, ddl) in [
+            ("auto_applied", "INTEGER NOT NULL DEFAULT 0"),
+            ("last_model_id", "TEXT NOT NULL DEFAULT ''"),
+        ] {
+            if !have_scans.iter().any(|c| c == name) {
+                conn.execute(&format!("ALTER TABLE ocr_scans ADD COLUMN {name} {ddl}"), [])?;
+            }
+        }
+        drop(have_scans);
+        let have_results: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(ocr_model_results)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for (name, ddl) in [("used_vision", "INTEGER NOT NULL DEFAULT 0")] {
+            if !have_results.iter().any(|c| c == name) {
+                conn.execute(&format!("ALTER TABLE ocr_model_results ADD COLUMN {name} {ddl}"), [])?;
             }
         }
         Ok(())

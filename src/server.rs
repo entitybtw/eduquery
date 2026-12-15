@@ -73,6 +73,9 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/export/students.csv", get(admin_api::export_students))
         .route("/api/v1/export/activities.csv", get(admin_api::export_activities))
         .route("/api/v1/export/analyses.csv", get(admin_api::export_analyses))
+        .route("/api/v1/export/documents.csv", get(admin_api::export_documents))
+        .route("/api/v1/export/ocr-images.zip", get(admin_api::export_ocr_images))
+        .route("/api/v1/usage/stats", get(admin_api::usage_stats))
         // ── движок llama.cpp ──
         .route("/api/v1/engine/status", get(admin_api::engine_status))
         .route("/api/v1/engine/install", post(admin_api::engine_install))
@@ -123,12 +126,12 @@ fn build_router(state: Arc<AppState>) -> Router {
             "/api/v1/columns/{id}",
             put(columns::update_handler).delete(columns::delete_handler),
         )
-        // ── OCR-сканирование и сравнение моделей ──
+        // ── OCR-сканирование и распознавание документов ──
         .route("/api/v1/ocr/status", get(ocr::status_handler))
         .route("/api/v1/ocr/recognize", post(ocr::recognize_handler))
         .route("/api/v1/ocr/parse", post(ocr::parse_handler))
         .route("/api/v1/ocr/apply", post(ocr::apply_handler))
-        .route("/api/v1/ocr/compare", post(ocr::compare_handler))
+        .route("/api/v1/ocr/analyze", post(ocr::analyze_handler))
         .route("/api/v1/ocr/history", get(ocr::history_handler))
         .route("/api/v1/ocr/model-stats", get(ocr::model_stats_handler))
         .route(
@@ -215,8 +218,9 @@ fn required_perm(method: &axum::http::Method, path: &str) -> Need {
         }
         "/api/v1/ocr/status" | "/api/v1/ocr/history" | "/api/v1/ocr/model-stats" => Need::Any,
         p if p.starts_with("/api/v1/ocr/scans/") && (read || p.ends_with("/image")) => Need::Any,
-        "/api/v1/ocr/compare" => Need::Perm("analyze"),
+        "/api/v1/ocr/analyze" => Need::Perm("analyze"),
         p if p.starts_with("/api/v1/ocr/") => Need::Perm("import"),
+        "/api/v1/usage/stats" => Need::Perm("models"),
         "/api/v1/generate" => Need::Perm("analyze"),
         "/api/v1/models/catalog" | "/api/v1/models/status" | "/api/v1/models" if read => Need::Any,
         "/api/v1/params" if read => Need::Any,
@@ -477,6 +481,7 @@ async fn get_student(State(state): State<Arc<AppState>>, Path(id): Path<i64>) ->
                 "portfolio_items": d.portfolio_items,
                 "behavior": d.behavior,
                 "meals": d.meals,
+                "documents": ocr::student_documents(&state.db, id),
                 "profile": profile,
             }))
             .into_response()
@@ -608,7 +613,7 @@ async fn stats(State(state): State<Arc<AppState>>, Query(q): Query<StatsQuery>) 
 // ── модели ──
 
 async fn catalog() -> Response {
-    Json(json!({"catalog": models::CATALOG})).into_response()
+    Json(json!({"catalog": models::catalog_json()})).into_response()
 }
 
 async fn list_models(State(state): State<Arc<AppState>>) -> Response {
@@ -638,9 +643,15 @@ async fn list_models(State(state): State<Arc<AppState>>) -> Response {
     };
 
     let files = state.store.list_files();
+    let mmproj: Vec<String> = files
+        .iter()
+        .filter(|(id, _)| state.store.has_mmproj(id))
+        .map(|(id, _)| id.clone())
+        .collect();
     Json(json!({
         "models": list,
         "files": files,
+        "mmproj": mmproj,
         "partials": state.store.partials(),
         "active": state.engine.active_model(),
         "loaded": state.engine.loaded_models(),
@@ -676,23 +687,38 @@ async fn download_model(
     }
     // Своя модель могла быть остановлена: ссылка сохранена при первом запуске,
     // поэтому после рестарта её тоже можно продолжить.
-    let (name, urls, expected_size) = if let Some(entry) = models::catalog_entry(&id) {
-        (
-            entry.name.to_string(),
-            models::candidate_urls(entry),
-            Some(entry.size_approx),
-        )
-    } else {
-        let Some(url) = state.db.get_setting(&format!("download_url:{id}")) else {
-            return json_err("модель не найдена в каталоге", StatusCode::NOT_FOUND);
+    let (name, urls, expected_size, mmproj_urls, mmproj_expected_size) =
+        if let Some(entry) = models::catalog_entry(&id) {
+            let mm_urls = entry
+                .mmproj_url
+                .map(models::candidate_urls_for)
+                .unwrap_or_default();
+            (
+                entry.name.to_string(),
+                models::candidate_urls(entry),
+                Some(entry.size_approx),
+                mm_urls,
+                entry.mmproj_size_approx,
+            )
+        } else {
+            let Some(url) = state.db.get_setting(&format!("download_url:{id}")) else {
+                return json_err("модель не найдена в каталоге", StatusCode::NOT_FOUND);
+            };
+            let name = state
+                .db
+                .get_setting(&format!("download_name:{id}"))
+                .unwrap_or_else(|| id.clone());
+            (name, vec![url], None, Vec::new(), 0)
         };
-        let name = state
-            .db
-            .get_setting(&format!("download_name:{id}"))
-            .unwrap_or_else(|| id.clone());
-        (name, vec![url], None)
-    };
-    spawn_download(state.clone(), id.clone(), name, urls, expected_size);
+    spawn_download(
+        state.clone(),
+        id.clone(),
+        name,
+        urls,
+        expected_size,
+        mmproj_urls,
+        mmproj_expected_size,
+    );
     Json(json!({"status": "started", "id": id})).into_response()
 }
 
@@ -725,7 +751,15 @@ async fn download_custom(
     let _ = state
         .db
         .set_setting(&format!("download_name:{id}"), &req.name);
-    spawn_download(state.clone(), id, req.name, vec![req.url], None);
+    spawn_download(
+        state.clone(),
+        id,
+        req.name,
+        vec![req.url],
+        None,
+        Vec::new(),
+        0,
+    );
     Json(json!({"status": "started"})).into_response()
 }
 
@@ -777,9 +811,22 @@ fn spawn_download(
     name: String,
     urls: Vec<String>,
     expected_size: Option<u64>,
+    mmproj_urls: Vec<String>,
+    mmproj_expected_size: u64,
 ) {
     tokio::spawn(async move {
-        match state.store.download(&id, &name, &urls, expected_size).await {
+        match state
+            .store
+            .download(
+                &id,
+                &name,
+                &urls,
+                expected_size,
+                &mmproj_urls,
+                mmproj_expected_size,
+            )
+            .await
+        {
             Ok(path) => {
                 tracing::info!("модель скачана: {}", path.display());
                 let sha = ModelStore::sha256(&path).unwrap_or_default();
@@ -951,11 +998,11 @@ fn build_messages(req: &GenRequest, params: &GenParams) -> Vec<ChatMessage> {
     let mut actual: Vec<ChatMessage> = Vec::new();
     if !req.messages.is_empty() {
         for m in &req.messages {
-            actual.push(ChatMessage { role: m.role.clone(), content: m.content.clone() });
+            actual.push(ChatMessage::text(&m.role, m.content.clone()));
         }
     } else if let Some(p) = &req.prompt {
         if !p.trim().is_empty() {
-            actual.push(ChatMessage { role: "user".into(), content: p.clone() });
+            actual.push(ChatMessage::text("user", p.clone()));
         }
     }
 
@@ -971,16 +1018,16 @@ pub(crate) fn compose_messages(
 ) -> Vec<ChatMessage> {
     let mut msgs: Vec<ChatMessage> = Vec::new();
     if !system.trim().is_empty() {
-        msgs.push(ChatMessage { role: "system".into(), content: system.to_string() });
+        msgs.push(ChatMessage::text("system", system));
     }
     if !example_input.trim().is_empty() {
-        msgs.push(ChatMessage { role: "user".into(), content: example_input.to_string() });
+        msgs.push(ChatMessage::text("user", example_input));
         if !example_answer.trim().is_empty() {
-            msgs.push(ChatMessage { role: "assistant".into(), content: example_answer.to_string() });
+            msgs.push(ChatMessage::text("assistant", example_answer));
         }
     } else if !example_answer.trim().is_empty() {
         // Ответ без запроса бессмысленен, но не теряем его молча.
-        msgs.push(ChatMessage { role: "assistant".into(), content: example_answer.to_string() });
+        msgs.push(ChatMessage::text("assistant", example_answer));
     }
     for m in actual {
         msgs.push(m.clone());

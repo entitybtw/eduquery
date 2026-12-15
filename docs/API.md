@@ -1,7 +1,7 @@
 # API
 
 Базовый префикс — `/api/v1`. Сервер по умолчанию слушает `http://localhost:8080`.
-Формат — JSON, кроме импорта (CSV/JSON) и экспорта (CSV).
+Формат — JSON, кроме импорта (CSV/JSON) и экспорта (CSV и ZIP).
 
 ## Авторизация
 
@@ -31,10 +31,10 @@ Authorization: Bearer <token>
 | Право | Что разрешает |
 |---|---|
 | `view` | обзор, ученики, статистика, чтение столбцов, истории сканов, статистики OCR и бенчмарков |
-| `analyze` | запросы к ИИ, сравнение моделей на скане (`/ocr/compare`) |
+| `analyze` | запросы к ИИ и распознавание документа моделью (`/ocr/analyze`) |
 | `import` | импорт, демо-данные, добавление записей, профиль ученика, сканирование/разбор/применение/удаление сканов и оценка результатов OCR, изменение столбцов |
-| `export` | скачивание CSV |
-| `models` | движок, модели, параметры, запуск/оценка/удаление бенчмарков |
+| `export` | скачивание CSV и архива фотографий документов |
+| `models` | движок, модели, параметры, статистика использования моделей (`/usage/stats`), запуск/оценка/удаление бенчмарков |
 | `users` | пользователи и запись настроек |
 
 Роль `admin` имеет все права.
@@ -75,6 +75,11 @@ GET    /api/v1/stats?group=
 `custom_titles` (объект «ключ → название столбца»). Ключи столбцов передаются в `custom` при
 сохранении профиля и импорте.
 
+`GET /api/v1/students/{id}` дополнительно возвращает `documents` — сканы с фотографиями этого
+ученика (до 200, новые сверху) для галереи в карточке: `id`, `created_at`, `original_filename`,
+`image_url`, `mime`, `size_bytes`, `ocr_text_preview`, `fields`, `applied`,
+`applied_activity_id`, `auto_applied`, `last_model_id`, `status`.
+
 Запись журнала (`ImportRow`): `kind`, `occurred_at`, `subject`, `title`, `score`, `max_score`,
 `grade`, `status`, `duration_min`, `amount`, `reason`, `excused`, `category`, `level`,
 `comment`. Обязательные поля зависят от `kind`; подробнее — [`DATA.md`](DATA.md).
@@ -107,24 +112,26 @@ DELETE /api/v1/columns/{id}          # удалить столбец и его �
 `portfolio`, `contacts`. `POST /api/v1/columns/templates` принимает `{"template":"portfolio"}` и
 возвращает `added` и обновлённый список `columns`.
 
-## OCR и сканы
+## OCR, распознавание документов и сканы
 
 ```
-GET    /api/v1/ocr/status                 # доступность tesseract
+GET    /api/v1/ocr/status                 # доступность tesseract и vision-модели
 POST   /api/v1/ocr/recognize              # multipart, поле file (право import)
+POST   /api/v1/ocr/analyze                # распознать документ моделью (право analyze)
 POST   /api/v1/ocr/parse                  # {"text":"…","scan_id":1} (право import)
 POST   /api/v1/ocr/apply                  # добавить в портфолио (право import)
-POST   /api/v1/ocr/compare                # сравнение моделей (право analyze)
 GET    /api/v1/ocr/history                # история сканов
-GET    /api/v1/ocr/model-stats            # статистика по моделям
+GET    /api/v1/ocr/model-stats            # статистика распознавания по моделям
 GET    /api/v1/ocr/scans/{id}             # скан и результаты моделей
 DELETE /api/v1/ocr/scans/{id}             # удалить скан и результаты (право import)
 GET    /api/v1/ocr/scans/{id}/image       # изображение скана
 POST   /api/v1/ocr/results/{id}/rating    # {"rating":1..5}, 0 — сброс (право import)
 ```
 
-`/ocr/status` → `{"available":true,"version":"tesseract 5…","lang":"rus+eng"}` или
-`{"available":false,"message":"…"}`.
+`/ocr/status` → `{"available":true,"binary":"tesseract","lang":"rus+eng","version":"tesseract 5…",
+"vision_available":true,"vision_model":"qwen2.5-vl-3b"}` или `{"available":false,"message":"…",
+"vision_available":…,"vision_model":…}`. `vision_model` — установленная vision-модель с
+проектором, если она есть.
 
 `/ocr/recognize` принимает JPG, PNG, WEBP, BMP, TIFF или GIF до 25 МБ, сохраняет изображение в
 `uploads/ocr/`, создаёт скан и возвращает:
@@ -140,12 +147,75 @@ POST   /api/v1/ocr/results/{id}/rating    # {"rating":1..5}, 0 — сброс (�
   "parser_fields": {…},
   "match": {"student_id":25,"full_name":"Иван Петров","group_name":"ИП-22",
             "school":"","confidence":1.0},
-  "image_url": "/api/v1/ocr/scans/1/image"
+  "image_url": "/api/v1/ocr/scans/1/image",
+  "ocr_error": null,
+  "vision_available": true
 }
 ```
 
-Если `tesseract` недоступен, ответ — `503` с понятным `error`. `/ocr/parse` разбирает
-исправленный текст и при наличии `scan_id` обновляет текст и `parser_fields` в том же скане.
+Если `tesseract` недоступен и vision-модели с проектором нет, ответ — `503` с понятным `error`
+(файл не сохраняется). Если vision-модель есть, скан сохраняется с пустым `text`,
+`ocr_error` содержит причину, а `vision_available=true` — фотографию распознает модель.
+`/ocr/parse` разбирает исправленный текст и при наличии `scan_id` обновляет текст и
+`parser_fields` в том же скане.
+
+`/ocr/analyze` (право `analyze`) — основная точка распознавания документа после загрузки фото:
+
+```json
+{
+  "scan_id": 1,
+  "text": "необязательный исправленный текст",
+  "model_id": "qwen2.5-vl-3b",
+  "auto_apply": true,
+  "student_id": null,
+  "update_school": false,
+  "params": {}
+}
+```
+
+Можно передать `text` без `scan_id` — тогда скан создаётся автоматически. Модель выбирается так:
+явный `model_id` → vision-модель с проектором (активная в приоритете) → активная/первая
+установленная. Если у выбранной модели есть проектор и у скана есть фото, изображение
+отправляется в `image_url` (data URL) **без текста OCR** — vision-модель сама читает фотографию:
+расположение и порядок блоков, заголовки, логотипы/эмблемы/гербы, печати, штампы, подписи и
+даты. Иначе модели передаётся частичный текст OCR как подсказка. Системный промпт — отдельная
+инструкция извлечения JSON-полей (общий промпт анализа и few-shot не используются),
+`temperature = 0.1`, `max_tokens` в диапазоне 384–1536. Поля ИИ сливаются с эвристическим
+разбором (для vision-модели приоритет у ИИ); `recognized_text` сохраняется в полях и тексте
+скана.
+
+Ответ (вызов синхронный, с keep-alive):
+
+```json
+{
+  "status": "ok",
+  "scan_id": 1,
+  "result_id": 7,
+  "model_id": "qwen2.5-vl-3b",
+  "model_name": "Qwen2.5-VL 3B Instruct",
+  "used_vision": true,
+  "text": "…",
+  "recognized_text": "…",
+  "fields": {…},
+  "parser_fields": {…},
+  "match": {…},
+  "auto_applied": true,
+  "applied": true,
+  "applied_activity_id": 512,
+  "student_id": 25,
+  "student_name": "Иван Петров",
+  "apply_error": null,
+  "parse_ok": true,
+  "agreement": 0.8
+}
+```
+
+Результат сохраняется в `ocr_model_results` (`used_vision`, `parse_ok`, `agreement`, токены,
+скорость, время, `loop_detected`), метрики пишутся в `usage_metrics` с `source="ocr_scan"`.
+При `auto_apply=true` (по умолчанию) и уверенном совпадении ученика (`confidence ≥ 0.75`) или
+явном `student_id` запись сразу добавляется в портфолио с фото; скан получает `auto_applied=1`,
+`last_model_id`, `applied_activity_id`, результат помечается `used=1`. Повторное применение уже
+применённого скана автоматически не выполняется.
 
 `/ocr/apply`:
 
@@ -162,32 +232,20 @@ POST   /api/v1/ocr/results/{id}/rating    # {"rating":1..5}, 0 — сброс (�
 }
 ```
 
-Создаёт запись портфолио (`details.source="ocr"`), при `update_school` обновляет школу ученика,
-записывает `custom` в пользовательские столбцы, помечает скан применённым и выбранный результат
-модели `used=1`. Ответ: `{"status":"ok","activity_id":…,"student_id":…,"student_name":"…"}`.
-
-`/ocr/compare`:
-
-```json
-{
-  "scan_id": 1,
-  "text": "необязательный исправленный текст",
-  "model_ids": ["gemma3-270m", "qwen2.5-1.5b"],
-  "params": {}
-}
-```
-
-Можно передать `text` без `scan_id` — тогда скан создаётся автоматически. Модели запускаются
-последовательно (до 12), с фиксированным промптом извлечения JSON-полей. Ответ — `{"scan":{…},
-"results":[…]}`; каждая модель содержит `id`, `model_id`, `model_name`, `status`
-(`pending`/`running`/`ok`/`error`), `error`, `raw_answer`, `fields`, `parse_ok`, `agreement`,
-`prompt_tokens`, `completion_tokens`, `tokens_per_sec`, `duration_ms`, `loop_detected`, `used`,
-`rating`, `created_at`. Успешные и ошибочные вызовы пишутся в `usage_metrics` с
-`source="ocr_compare"`.
+Создаёт запись портфолио (`details.source="ocr"`, `details.scan_id`, `details.image_url` и
+`details.photo` при наличии скана с фото, `recognized_text`, `raw_text`), при `update_school`
+обновляет школу ученика, записывает `custom` в пользовательские столбцы, помечает скан
+применённым и выбранный результат модели `used=1`. Ответ:
+`{"status":"ok","activity_id":…,"student_id":…,"student_name":"…"}`.
 
 `/ocr/history` → `{"scans":[…]}` (последние 100): `id`, `created_at`, `original_filename`,
-`ocr_text_preview`, `fields`, `student_id`, `student_name`, `applied`, `status`,
-`results_total`, `results_ok`, `avg_agreement`, `has_image`.
+`ocr_text_preview`, `fields`, `student_id`, `student_name`, `applied`, `auto_applied`,
+`last_model_id`, `status`, `results_total`, `results_ok`, `avg_agreement`, `has_image`.
+
+`GET /api/v1/ocr/scans/{id}` → `{"scan":{…},"results":[…]}`; `scan` содержит `id`, `created_at`,
+`updated_at`, `original_filename`, `image_url`, `mime`, `size_bytes`, `ocr_text`, `fields`,
+`parser_fields`, `student_id`, `student_name`, `applied`, `applied_activity_id`,
+`auto_applied`, `last_model_id`, `status`, `error`.
 
 `/ocr/model-stats` → `{"models":[…]}`: `model_id`, `model_name`, `calls`, `ok`, `errors`,
 `parse_rate`, `avg_duration_ms`, `avg_tps`, `avg_agreement`, `avg_rating`, `used_count`,
@@ -201,6 +259,8 @@ GET  /api/v1/import/template.csv
 GET  /api/v1/export/students.csv?q=&group=&sort=
 GET  /api/v1/export/activities.csv
 GET  /api/v1/export/analyses.csv
+GET  /api/v1/export/documents.csv?student_id=&q=&group=
+GET  /api/v1/export/ocr-images.zip?student_id=&q=&group=
 GET  /api/v1/benchmarks/export.csv
 ```
 
@@ -208,6 +268,16 @@ GET  /api/v1/benchmarks/export.csv
 Шаблон импорта доступен с правом `import`. В экспорт учеников и шаблон импорта входят колонка
 `Школа` и все пользовательские столбцы; при импорте заголовки пользовательских столбцов
 сопоставляются по названию или ключу.
+
+`documents.csv` — таблица распознанных документов отдельно от фотографий: `№ скана`, `Дата`,
+`Файл`, `Ученик`, `ID ученика`, `Группа`, `Тип документа`, `Название`, `Уровень`, `Результат`,
+`Предмет`, `Дата документа`, `Школа`, `Класс из документа`, `Распознанный текст`, `OCR-текст`,
+`Модель`, `Vision-модель`, `Применён`, `Автоприменение`, `Запись портфолио`, `Статус`, `Ошибка`,
+`Есть фото`.
+
+`ocr-images.zip` — архив фотографий документов (метод store, без сжатия), имена файлов
+`<номер скана>-<имя файла>`. Оба экспорта поддерживают фильтры: `student_id` — конкретный ученик,
+`q` — поиск по ФИО, имени файла, OCR-тексту и полям, `group` — группа ученика.
 
 ## Модели и движок
 
@@ -225,11 +295,19 @@ GET  /api/v1/engine/status
 POST /api/v1/engine/install
 ```
 
-`GET /api/v1/models` возвращает `models`, `files` (`[[id, size], …]`), `partials`
-(`[[id, size], …]`), `active` (путь), `loaded`, `downloads`.
+`GET /api/v1/models` возвращает `models`, `files` (`[[id, size], …]`), `mmproj` (id моделей, у
+которых на диске есть проектор), `partials` (`[[id, size], …]`), `active` (путь), `loaded`,
+`downloads`.
+
+`GET /api/v1/models/catalog` дополнительно отдаёт для записей каталога `vision` (булево),
+`mmproj_size_approx` и `total_size_approx` (модель + проектор).
+
+Для vision-моделей каталога (`qwen2.5-vl-3b`) загрузка скачивает основной GGUF
+`<id>.gguf` и проектор `<id>.mmproj.gguf` (каждый со своим `.part`). `phase` в прогрессе
+загрузки: `model` / `mmproj` / `done`.
 
 Загрузка идёт в фоне. `status`: `running` / `done` / `error` / `cancelled`. Прогресс:
-`{"id","name","received","total","status","error","file","url"}`.
+`{"id","name","received","total","status","error","file","url","phase"}`.
 
 `POST /api/v1/models/download/cancel` останавливает загрузку, сохраняя `.gguf.part`.
 Обработчик ждёт до 5 секунд, пока задача действительно завершится, и отвечает `409`,
@@ -242,9 +320,10 @@ POST /api/v1/engine/install
 
 ## Генерация и анализ
 
-Сравнение моделей на OCR-скане описано выше в разделе «OCR и сканы»: оно требует `analyze`,
-использует отдельный системный промпт извлечения JSON-полей и сохраняет результаты в
-`ocr_model_results`.
+Распознавание документа моделью (`/ocr/analyze`) описано выше в разделе «OCR, распознавание
+документов и сканы»: требует `analyze`, использует отдельный системный промпт извлечения
+JSON-полей и сохраняет результат в `ocr_model_results`. Если у модели есть проектор,
+`/ocr/analyze` передаёт изображение vision-модели без текста OCR; иначе используется текст OCR.
 
 ```
 POST /api/v1/generate
@@ -372,7 +451,7 @@ GET    /api/v1/benchmarks/export.csv
 `error`, `answer`, `prompt_tokens`, `completion_tokens`, `tokens_per_sec`, `duration_ms`,
 `loop_detected`, `rating`, `created_at`.
 
-## Пользователи и настройки
+## Пользователи, настройки и статистика моделей
 
 ```
 GET/POST      /api/v1/users
@@ -380,12 +459,41 @@ PUT/DELETE    /api/v1/users/{id}
 POST          /api/v1/me/password
 GET/POST      /api/v1/params
 GET/POST      /api/v1/settings/{key}
+GET           /api/v1/usage/stats
 POST          /api/v1/seed
 GET           /health
 ```
 
 `/users` требует `users`; `/settings/{key}` читается всем, записывается с `users`; демо-данные —
 `import`. `/health` публичен и возвращает `{"status":"ok"}`.
+
+`GET /api/v1/usage/stats` требует `models` и собирает статистику автоматически из
+`usage_metrics` (все вызовы ИИ: генерация, бенчмарки, распознавание документов, анализы):
+
+```json
+{
+  "overall": {"calls": 12, "ok": 11, "errors": 1, "prompt_tokens": 5000,
+              "completion_tokens": 3000, "total_tokens": 8000,
+              "avg_duration_ms": 12000.0, "avg_tps": 19.1, "loops": 0, "last_at": "…"},
+  "by_model": [{"model_id":"qwen2.5-1.5b","model_name":"Qwen2.5 1.5B Instruct",
+                "calls":12,"ok":11,"errors":1,"prompt_tokens":5000,
+                "completion_tokens":3000,"total_tokens":8000,
+                "avg_duration_ms":12000.0,"avg_tps":19.1,"loops":0,"last_at":"…"}],
+  "by_source": [{"source":"ocr_scan","calls":3,"ok":3,"errors":0,
+                 "prompt_tokens":1200,"completion_tokens":400,"total_tokens":1600,
+                 "avg_duration_ms":8000.0,"avg_tps":20.0,"loops":0,"last_at":"…"}],
+  "by_pair": [{"model_id":"qwen2.5-1.5b","model_name":"Qwen2.5 1.5B Instruct",
+               "source":"ocr_scan","calls":3,"ok":3,"errors":0,
+               "prompt_tokens":1200,"completion_tokens":400,"total_tokens":1600,
+               "avg_duration_ms":8000.0,"avg_tps":20.0,"loops":0,"last_at":"…"}],
+  "recent": [{"id":12,"created_at":"…","model_id":"qwen2.5-1.5b",
+              "model_name":"Qwen2.5 1.5B Instruct","source":"ocr_scan",
+              "prompt_tokens":400,"completion_tokens":150,"duration_ms":7000,
+              "tokens_per_sec":21.4,"loop_detected":false,"ok":true,"error":""}]
+}
+```
+
+`recent` содержит последние 100 записей.
 
 ## Долгие запросы
 

@@ -272,7 +272,7 @@ fn template_defs(id: &str) -> Option<Vec<(&'static str, &'static str, &'static [
 
 pub fn templates() -> Value {
     let meta = [
-        ("default", "Базовый шаблон для завуча"),
+        ("default", "Базовый шаблон"),
         ("portfolio", "Портфолио и достижения"),
         ("contacts", "Контакты и класс"),
     ];

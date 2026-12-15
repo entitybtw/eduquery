@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Электронный Завуч</title>
-<meta name="app-version" content="0.1.0">
+<meta name="app-version" content="0.2.0">
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/assets/style.css">
 </head>
@@ -102,6 +102,8 @@
         <button class="b" data-perm="import" onclick="openColumns()">Столбцы</button>
         <button class="b" data-perm="export" onclick="exportStudents()" title="Скачать таблицу ровно с текущим поиском, фильтром и сортировкой">Скачать таблицу (CSV)</button>
         <button class="b" data-perm="export" onclick="exportUrl('activities.csv')" title="Все записи активностей. Файл можно загрузить обратно через импорт">Скачать все записи (CSV)</button>
+        <button class="b" data-perm="export" onclick="exportDocuments(true)" title="Таблица распознанных документов с учётом текущего поиска и группы">Скачать документы (CSV)</button>
+        <button class="b" data-perm="export" onclick="exportOcrImages(true)" title="Фотографии документов одним архивом с учётом текущего поиска и группы">Скачать фото документов (ZIP)</button>
       </div>
       <div id="studentsList"></div>
       <div class="sh" data-perm="import"><span class="sh-t">Импорт данных</span>
@@ -167,6 +169,8 @@
       <div class="sh">
         <span class="sh-t">Сканирование грамот и документов</span>
         <button class="b" onclick="loadOcr()">Обновить</button>
+        <button class="b" data-perm="export" onclick="exportDocuments()" title="Таблица распознанных документов">Скачать документы (CSV)</button>
+        <button class="b" data-perm="export" onclick="exportOcrImages()" title="Все фотографии документов одним архивом">Скачать фото (ZIP)</button>
       </div>
       <div id="ocrStatus" class="notice" style="display:none"></div>
       <div class="grid2">
@@ -181,14 +185,26 @@
           <div id="ocrPreviewWrap" class="ocr-preview" style="display:none">
             <img id="ocrPreview" alt="Предпросмотр документа">
           </div>
-          <div class="fg" style="margin-top:10px"><label>Текст документа (можно исправить вручную)</label>
-            <textarea id="ocrText" rows="6" placeholder="Сфотографируйте документ или вставьте сюда распознанный текст…"></textarea>
+          <div class="fg" style="margin-top:10px"><label>Модель для распознавания</label>
+            <select id="ocrModel"><option value="">Авто: vision-модель (читает фото)</option></select>
+            <div class="hint">Нейросеть сама читает фотографию: расположение блоков, заголовки, логотипы, эмблемы, печати, штампы и подписи. OCR ниже — лишь частичная подсказка.</div>
           </div>
-          <button class="b" onclick="parseOcrText()">Разобрать текст</button>
-          <span id="ocrMatchHint" class="muted" style="margin-left:8px"></span>
+          <label class="check" style="margin-bottom:10px"><input type="checkbox" id="ocrAutoApply" checked> Автоматически добавлять в портфолио при уверенном совпадении ученика</label>
+          <div class="fg" style="margin-top:10px"><label>Текст OCR (частично; можно исправить вручную)</label>
+            <textarea id="ocrText" rows="6" placeholder="Сфотографируйте документ или вставьте сюда текст…"></textarea>
+          </div>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <button class="b" onclick="parseOcrText()">Разобрать текст</button>
+            <button class="b b-p" data-perm="analyze" onclick="analyzeOcr()">Распознать с ИИ</button>
+            <span id="ocrMatchHint" class="muted"></span>
+          </div>
+          <div class="fg" style="margin-top:10px"><label>Текст, распознанный ИИ</label>
+            <textarea id="ocrAiText" rows="4" readonly placeholder="Появится после распознавания фотографии моделью…"></textarea>
+          </div>
         </div>
         <div class="panel">
           <h3>2. Проверьте данные</h3>
+          <div id="ocrAiSummary" class="notice" style="display:none"></div>
           <div class="form-grid">
             <div class="fg"><label>Тип документа</label><input id="ocrDocType" list="dlOcrDocType" placeholder="Грамота"></div>
             <div class="fg"><label>Категория</label><input id="ocrCategory" placeholder="Грамота"></div>
@@ -222,33 +238,22 @@
         </div>
       </div>
 
-      <div class="panel adv-only" data-perm="analyze">
+      <div class="panel" id="ocrResultPanel" style="display:none">
         <div class="panel-h">
-          <h3>Сравнить модели на этом документе</h3>
-          <span id="ocrCompareTag"></span>
+          <h3>Ответ модели на документ</h3>
+          <span id="ocrResultTag" class="muted"></span>
         </div>
-        <p class="muted">Выбранные модели по очереди извлекут поля из одного текста. Результаты, скорость и оценка сохранятся в базе для статистики.</p>
-        <div class="checks" id="ocrModels"></div>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
-          <button class="b b-p" onclick="compareOcrModels()">Сравнить модели</button>
-          <button class="b" onclick="loadOcrModels()">Обновить список моделей</button>
-        </div>
-        <div id="ocrCompareMsg" class="output"></div>
         <div id="ocrResults" class="ocr-results"></div>
       </div>
 
       <div class="panel">
         <div class="panel-h">
-          <h3>Статистика сравнений моделей</h3>
-          <button class="b" onclick="loadOcrStats()">Обновить</button>
-        </div>
-        <div id="ocrModelStats"></div>
-      </div>
-
-      <div class="panel">
-        <div class="panel-h">
           <h3>История сканов</h3>
-          <button class="b" onclick="loadOcrHistory()">Обновить</button>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="b" onclick="loadOcrHistory()">Обновить</button>
+            <button class="b" data-perm="export" onclick="exportDocuments()">Документы (CSV)</button>
+            <button class="b" data-perm="export" onclick="exportOcrImages()">Фото (ZIP)</button>
+          </div>
         </div>
         <div id="ocrHistory"></div>
       </div>
@@ -532,6 +537,23 @@
           <div class="hint">Пример отправляется перед реальным запросом парой «запрос — ответ»: модель видит, как нужно оформлять результат. Системный промпт при этом не меняется. Пустые поля отключают пример.</div>
         </div>
       </div>
+      <div class="panel adv-only" data-perm="models">
+        <div class="panel-h">
+          <h3>Статистика использования моделей</h3>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="b" onclick="loadUsageStats()">Обновить</button>
+          </div>
+        </div>
+        <p class="muted">Собирается автоматически при всех обращениях к моделям: разборы, вопросы, характеристики, бенчмарки, распознавание документов и сравнения. Хранится в таблице <code>usage_metrics</code>.</p>
+        <div id="usageStats"></div>
+        <div class="sec">
+          <div class="panel-h">
+            <div class="sec-t" style="margin:0;border:none;padding:0">Качество распознавания документов</div>
+            <button class="b b-sm" onclick="loadOcrStats()">Обновить</button>
+          </div>
+          <div id="ocrModelStats"></div>
+        </div>
+      </div>
     </div>
   </div>
 </div>
@@ -605,7 +627,7 @@
     <div class="panel" style="margin-bottom:12px">
       <h3>Шаблоны</h3>
       <div class="row3">
-        <div class="fg"><label>Готовый набор столбцов</label><select id="colTemplate"></select></div>
+        <div class="fg"><label>Шаблон столбцов</label><select id="colTemplate"></select></div>
         <div class="fg"><label>&nbsp;</label><button class="b" onclick="applyColumnTemplate()">Добавить из шаблона</button></div>
       </div>
     </div>
