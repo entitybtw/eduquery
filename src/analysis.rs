@@ -34,6 +34,9 @@ pub fn render_context(d: &StudentDetail) -> String {
     if !s.group_name.is_empty() {
         out.push_str(&format!("Класс/группа: {}\n", s.group_name));
     }
+    if !s.school.trim().is_empty() {
+        out.push_str(&format!("Школа: {}\n", s.school.trim()));
+    }
     if let Some(g) = s.grade {
         out.push_str(&format!("Курс: {g}\n"));
     }
@@ -54,6 +57,22 @@ pub fn render_context(d: &StudentDetail) -> String {
         out.push_str("Сведения о семье:\n");
         out.push_str(s.family.trim());
         out.push('\n');
+    }
+
+    // ── дополнительные сведения (пользовательские столбцы) ──
+    if !s.custom.is_empty() {
+        out.push_str("\n== ДОПОЛНИТЕЛЬНЫЕ СВЕДЕНИЯ ==\n");
+        for (key, value) in &s.custom {
+            if value.trim().is_empty() {
+                continue;
+            }
+            let title = s
+                .custom_titles
+                .get(key)
+                .map(String::as_str)
+                .unwrap_or(key.as_str());
+            out.push_str(&format!("{title}: {}\n", value.trim()));
+        }
     }
 
     // ── успеваемость ──
@@ -288,8 +307,8 @@ pub const DEFAULT_SYSTEM_PROMPT: &str = "\
 понять ситуацию с учеником. Отвечай по-русски, спокойным деловым тоном.
 
 Что ты получаешь. В каждом запросе приходит текстовая выгрузка по ученику, разбитая на разделы:
-ИДЕНТИФИКАЦИЯ (ФИО, класс, дата рождения), СЕМЬЯ И БЫТ (адрес, сведения о родителях, братьях и сёстрах, \
-условиях воспитания), УСПЕВАЕМОСТЬ (результаты работ в процентах от максимума), ОЦЕНКИ (5-балльная шкала, где 5 — высшая, \
+ИДЕНТИФИКАЦИЯ (ФИО, класс, школа, дата рождения), СЕМЬЯ И БЫТ (адрес, сведения о родителях, братьях и сёстрах, \
+условиях воспитания), ДОПОЛНИТЕЛЬНЫЕ СВЕДЕНИЯ (пользовательские поля: классный руководитель, кружки, примечания и т. п.), УСПЕВАЕМОСТЬ (результаты работ в процентах от максимума), ОЦЕНКИ (5-балльная шкала, где 5 — высшая, \
 2 — неудовлетворительно), ПРОПУСКИ (в уроках, с причинами и пометкой, уважительная ли причина), \
 ПОРТФОЛИО (достижения, грамоты, благодарности, участие в конкурсах и олимпиадах с уровнем), \
 ПОВЕДЕНИЕ (поощрения, замечания, нарушения), ПИТАНИЕ (посещаемость столовой), а также последние работы.
@@ -439,10 +458,12 @@ pub fn build_profile_json(d: &StudentDetail) -> serde_json::Value {
         "external_id": d.summary.external_id,
         "full_name": d.summary.full_name,
         "group": d.summary.group_name,
+        "school": d.summary.school,
         "grade": d.summary.grade,
         "birth_date": d.summary.birth_date,
         "address": d.summary.address,
         "family": d.summary.family,
+        "custom": d.summary.custom,
         "activities": d.summary.activities,
         "avg_ratio": d.summary.avg_ratio,
         "avg_grade": d.summary.avg_grade,

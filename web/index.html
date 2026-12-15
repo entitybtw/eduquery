@@ -3,8 +3,8 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>eduquery</title>
-<meta name="app-version" content="0.0.6">
+<title>Электронный Завуч</title>
+<meta name="app-version" content="0.1.0">
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/assets/style.css">
 </head>
@@ -19,7 +19,7 @@
 <!-- ══════════════ Экран входа ══════════════ -->
 <div id="login" class="login-wrap">
   <div class="login-box">
-    <div class="logo">edu<span>query</span></div>
+    <div class="logo">Электронный <span>Завуч</span></div>
     <h1>Вход</h1>
     <div class="fg"><label>Логин</label><input id="iUser" placeholder="admin" autocomplete="username"></div>
     <div class="fg"><label>Пароль</label><input id="iPass" type="password" placeholder="••••••••" autocomplete="current-password"></div>
@@ -32,10 +32,11 @@
 <div id="app" style="display:none">
   <nav>
     <div class="ni">
-      <div class="logo">edu<span>query</span></div>
+      <div class="logo">Электронный <span>Завуч</span></div>
       <div class="nt">
         <div class="ntb a" data-tab="dashboard" onclick="tab('dashboard')">Обзор</div>
         <div class="ntb" data-tab="students" onclick="tab('students')">Ученики</div>
+        <div class="ntb" data-tab="ocr" onclick="tab('ocr')">Сканировать</div>
         <div class="ntb" data-tab="stats" onclick="tab('stats')">Статистика</div>
         <div class="ntb" data-tab="analyze" onclick="tab('analyze')">Анализ ИИ</div>
         <div class="ntb" data-tab="benchmarks" onclick="tab('benchmarks')">Бенчмарки</div>
@@ -44,8 +45,9 @@
         <div class="ntb" data-tab="users" onclick="tab('users')" id="tabUsers" style="display:none">Пользователи</div>
       </div>
       <div class="st">
-        <span>Модель: <b id="activeModel">не выбрана</b></span>
+        <span class="model-info">Модель: <b id="activeModel">не выбрана</b></span>
         <span id="meBox" title="Нажмите, чтобы сменить пароль" onclick="openPass()" style="cursor:pointer"></span>
+        <button class="b" id="simpleToggle" onclick="toggleSimple()" title="Скрыть или показать сложные разделы">Простой вид</button>
         <button class="b" onclick="cycleTheme()" title="Тема">
           <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor"><path d="M12 3a9 9 0 1 0 9 9c0-.46-.04-.92-.1-1.36a5.389 5.389 0 0 1-4.4 2.26 5.403 5.403 0 0 1-3.14-9.8c-.44-.06-.9-.1-1.36-.1z"/></svg>
         </button>
@@ -86,7 +88,7 @@
     <div id="p-students" style="display:none">
       <div class="sh">
         <span class="sh-t">Ученики</span>
-        <input class="search" id="qStudents" placeholder="Поиск по имени, ID, группе, семье…" oninput="loadStudents()">
+        <input class="search" id="qStudents" placeholder="Поиск по имени, ID, группе, школе, семье…" oninput="loadStudents()">
         <select class="search" id="fGroup" onchange="loadStudents()"><option value="">Все группы</option></select>
         <select class="search" id="fSort" onchange="loadStudents()">
           <option value="">Сортировка: по id</option>
@@ -97,6 +99,7 @@
           <option value="recent">По последней активности</option>
         </select>
         <button class="b" onclick="loadStudents()">Обновить</button>
+        <button class="b" data-perm="import" onclick="openColumns()">Столбцы</button>
         <button class="b" data-perm="export" onclick="exportStudents()" title="Скачать таблицу ровно с текущим поиском, фильтром и сортировкой">Скачать таблицу (CSV)</button>
         <button class="b" data-perm="export" onclick="exportUrl('activities.csv')" title="Все записи активностей. Файл можно загрузить обратно через импорт">Скачать все записи (CSV)</button>
       </div>
@@ -108,7 +111,7 @@
           <input type="checkbox" id="importReplace"> заменить все текущие данные
         </label>
       </div>
-      <div class="panel" data-perm="import">
+      <div class="panel adv-only" data-perm="import">
         <h3>Формат файла</h3>
         <p class="muted">Одна строка — одна запись. Колонки на русском, порядок любой, лишние можно не заполнять.
         Обязательно «ID ученика» или «ФИО». «Тип записи»: <code>Домашняя работа</code>, <code>Контрольная работа</code>, <code>Проект</code>,
@@ -142,17 +145,112 @@
         <div class="form-grid">
           <div class="fg"><label>ФИО</label><input id="pfName"></div>
           <div class="fg"><label>Группа / класс</label><input id="pfGroup" placeholder="7А"></div>
+          <div class="fg"><label>Школа</label><input id="pfSchool" placeholder="МБОУ «Школа № 12 г. Примерска»"></div>
           <div class="fg"><label>Дата рождения</label><input id="pfBirth" placeholder="ГГГГ-ММ-ДД"></div>
           <div class="fg"><label>Класс (1–11)</label><input id="pfGrade" type="number" min="1" max="11"></div>
           <div class="fg"><label>Эл. почта</label><input id="pfEmail" type="email"></div>
           <div class="fg"><label>Адрес проживания</label><input id="pfAddress" placeholder="Город, улица, дом, квартира"></div>
         </div>
+        <div id="pfCustom"></div>
         <div class="fg"><label>Семья и быт</label>
           <textarea id="pfFamily" rows="6" placeholder="Родители и другие члены семьи, братья и сёстры, жилищные условия, особенности воспитания и быта"></textarea>
         </div>
         <button class="b b-p" onclick="saveProfile()">Сохранить профиль</button>
         <div class="hint">Эти сведения попадают в промпт анализа и в официальную характеристику. Заполняйте только те данные, которые нужны для работы.</div>
         <div id="pfMsg" class="output"></div>
+      </div>
+    </div>
+
+
+    <!-- ─────── Сканирование (OCR) ─────── -->
+    <div id="p-ocr" style="display:none">
+      <div class="sh">
+        <span class="sh-t">Сканирование грамот и документов</span>
+        <button class="b" onclick="loadOcr()">Обновить</button>
+      </div>
+      <div id="ocrStatus" class="notice" style="display:none"></div>
+      <div class="grid2">
+        <div class="panel">
+          <h3>1. Фотография или текст документа</h3>
+          <div class="ocr-camera-btns">
+            <button class="b b-p" onclick="$('ocrCameraInput').click()">Сфотографировать</button>
+            <button class="b" onclick="$('ocrGalleryInput').click()">Выбрать из галереи</button>
+            <input type="file" id="ocrCameraInput" accept="image/*" capture="environment" style="display:none" onchange="handleOcrFile(this)">
+            <input type="file" id="ocrGalleryInput" accept="image/*" style="display:none" onchange="handleOcrFile(this)">
+          </div>
+          <div id="ocrPreviewWrap" class="ocr-preview" style="display:none">
+            <img id="ocrPreview" alt="Предпросмотр документа">
+          </div>
+          <div class="fg" style="margin-top:10px"><label>Текст документа (можно исправить вручную)</label>
+            <textarea id="ocrText" rows="6" placeholder="Сфотографируйте документ или вставьте сюда распознанный текст…"></textarea>
+          </div>
+          <button class="b" onclick="parseOcrText()">Разобрать текст</button>
+          <span id="ocrMatchHint" class="muted" style="margin-left:8px"></span>
+        </div>
+        <div class="panel">
+          <h3>2. Проверьте данные</h3>
+          <div class="form-grid">
+            <div class="fg"><label>Тип документа</label><input id="ocrDocType" list="dlOcrDocType" placeholder="Грамота"></div>
+            <div class="fg"><label>Категория</label><input id="ocrCategory" placeholder="Грамота"></div>
+            <div class="fg"><label>Название / событие</label><input id="ocrTitle" placeholder="Олимпиада по математике"></div>
+            <div class="fg"><label>Ученик (как в документе)</label><input id="ocrStudentName" placeholder="Иванов Иван"></div>
+            <div class="fg"><label>Школа</label><input id="ocrSchool"></div>
+            <div class="fg"><label>Класс / группа</label><input id="ocrGroup"></div>
+            <div class="fg"><label>Уровень</label>
+              <select id="ocrLevel">
+                <option value="">Не указан</option>
+                <option>Школьный</option><option>Муниципальный</option><option>Региональный</option>
+                <option>Всероссийский</option><option>Международный</option>
+              </select></div>
+            <div class="fg"><label>Результат / место</label><input id="ocrResult" placeholder="1 место"></div>
+            <div class="fg"><label>Предмет</label><input id="ocrSubject"></div>
+            <div class="fg"><label>Дата</label><input id="ocrDate" type="date"></div>
+            <div class="fg"><label>Комментарий</label><input id="ocrComment"></div>
+          </div>
+          <datalist id="dlOcrDocType">
+            <option>Грамота</option><option>Диплом</option><option>Благодарность</option>
+            <option>Сертификат</option><option>Достижение</option><option>Медаль</option>
+          </datalist>
+          <div class="fg"><label>Ученик в базе</label><select id="ocrStudent"></select></div>
+          <label class="check" style="margin-bottom:10px"><input type="checkbox" id="ocrUpdateSchool" checked> Сохранить школу в профиль ученика</label>
+          <div class="form-grid">
+            <div class="fg"><label>Заполнить столбец (необязательно)</label><select id="ocrCustomCol"><option value="">— не заполнять —</option></select></div>
+            <div class="fg"><label>Значение столбца</label><input id="ocrCustomVal" placeholder="Например: Грамота, 1 место"></div>
+          </div>
+          <button class="b b-p" onclick="applyOcr()">Добавить в портфолио</button>
+          <div id="ocrApplyMsg" class="output"></div>
+        </div>
+      </div>
+
+      <div class="panel adv-only" data-perm="analyze">
+        <div class="panel-h">
+          <h3>Сравнить модели на этом документе</h3>
+          <span id="ocrCompareTag"></span>
+        </div>
+        <p class="muted">Выбранные модели по очереди извлекут поля из одного текста. Результаты, скорость и оценка сохранятся в базе для статистики.</p>
+        <div class="checks" id="ocrModels"></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:10px">
+          <button class="b b-p" onclick="compareOcrModels()">Сравнить модели</button>
+          <button class="b" onclick="loadOcrModels()">Обновить список моделей</button>
+        </div>
+        <div id="ocrCompareMsg" class="output"></div>
+        <div id="ocrResults" class="ocr-results"></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-h">
+          <h3>Статистика сравнений моделей</h3>
+          <button class="b" onclick="loadOcrStats()">Обновить</button>
+        </div>
+        <div id="ocrModelStats"></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-h">
+          <h3>История сканов</h3>
+          <button class="b" onclick="loadOcrHistory()">Обновить</button>
+        </div>
+        <div id="ocrHistory"></div>
       </div>
     </div>
 
@@ -387,7 +485,24 @@
     <!-- ─────── Настройки ─────── -->
     <div id="p-settings" style="display:none">
       <div class="sh"><span class="sh-t">Настройки</span></div>
-      <div class="grid2">
+      <div class="panel">
+        <h3>Интерфейс</h3>
+        <div class="form-grid">
+          <div class="fg"><label>Акцентный цвет</label><input type="color" id="acPick" oninput="applyAccent(this.value)"></div>
+          <div class="fg"><label>Тема</label>
+            <select id="themeSel" onchange="setTheme(this.value)">
+              <option value="dark">Тёмная</option>
+              <option value="light">Светлая</option>
+              <option value="black">Чёрная</option>
+            </select>
+          </div>
+          <div class="fg"><label>Режим интерфейса</label>
+            <label class="check"><input type="checkbox" id="setSimple" onchange="toggleSimple(this.checked)"> Простой режим (скрыть сложные разделы)</label>
+          </div>
+        </div>
+        <div class="hint">Простой режим оставляет только обзор, учеников, сканирование, статистику, анализ ИИ и базовые настройки. Переключить его можно кнопкой в шапке.</div>
+      </div>
+      <div class="grid2 adv-only" data-perm="models">
         <div class="panel">
           <h3>Параметры генерации</h3>
           <div class="fg"><label>Temperature (0 = детерминированно)</label><input type="number" id="pTemp" step="0.05" min="0" max="2"></div>
@@ -415,17 +530,6 @@
           <button class="b b-p" onclick="saveParams()">Сохранить</button>
           <button class="b" onclick="clearExample()">Очистить пример</button>
           <div class="hint">Пример отправляется перед реальным запросом парой «запрос — ответ»: модель видит, как нужно оформлять результат. Системный промпт при этом не меняется. Пустые поля отключают пример.</div>
-          <div class="panel" style="margin-top:14px">
-            <h3>Интерфейс</h3>
-            <div class="fg"><label>Акцентный цвет</label><input type="color" id="acPick" oninput="applyAccent(this.value)"></div>
-            <div class="fg"><label>Тема</label>
-              <select id="themeSel" onchange="setTheme(this.value)">
-                <option value="dark">Тёмная</option>
-                <option value="light">Светлая</option>
-                <option value="black">Чёрная</option>
-              </select>
-            </div>
-          </div>
         </div>
       </div>
     </div>
@@ -495,6 +599,39 @@
   </div>
 </div>
 
+<div id="mColumns" class="mbg">
+  <div class="md md-wide" onclick="event.stopPropagation()">
+    <div class="md-h"><h2>Столбцы таблицы</h2><button class="b" onclick="closeColumns()">Закрыть</button></div>
+    <div class="panel" style="margin-bottom:12px">
+      <h3>Шаблоны</h3>
+      <div class="row3">
+        <div class="fg"><label>Готовый набор столбцов</label><select id="colTemplate"></select></div>
+        <div class="fg"><label>&nbsp;</label><button class="b" onclick="applyColumnTemplate()">Добавить из шаблона</button></div>
+      </div>
+    </div>
+    <div id="columnsList"></div>
+    <div class="panel" style="margin-top:12px">
+      <h3 id="colFormTitle">Новый столбец</h3>
+      <div class="form-grid">
+        <div class="fg"><label>Название</label><input id="colTitle" placeholder="Классный руководитель"></div>
+        <div class="fg"><label>Тип</label>
+          <select id="colKind" onchange="columnKindChanged()">
+            <option value="text">Текст</option><option value="number">Число</option>
+            <option value="date">Дата</option><option value="select">Список</option>
+          </select>
+        </div>
+        <div class="fg" id="colOptionsBox"><label>Варианты списка (через запятую)</label><input id="colOptions" placeholder="Да, Нет, Не указано"></div>
+        <div class="fg"><label>Значение по умолчанию</label><input id="colDefault"></div>
+        <div class="fg"><label>Позиция (пусто = в конец)</label><input id="colPos" type="number"></div>
+        <div class="fg"><label>&nbsp;</label><label class="check"><input type="checkbox" id="colShow" checked> Показывать в таблице</label></div>
+      </div>
+      <button class="b b-p" id="colSaveBtn" onclick="saveColumn()">Добавить столбец</button>
+      <button class="b" onclick="resetColumnForm()">Сбросить</button>
+      <div id="colMsg" class="output"></div>
+    </div>
+  </div>
+</div>
+
 <div id="mRecord" class="mbg">
   <div class="md" onclick="event.stopPropagation()">
     <div class="md-h"><h2>Добавить запись</h2><button class="b" onclick="closeRecord()">Закрыть</button></div>
@@ -544,5 +681,6 @@
 <div id="toasts"></div>
 <script src="/assets/app.js"></script>
 <script src="/assets/stats.js"></script>
+<script src="/assets/ocr.js"></script>
 </body>
 </html>

@@ -1,0 +1,345 @@
+# Electronic Zavuch (eduquery)
+
+[Русская версия](README.md)
+
+A local LLM platform for analysing students' academic performance: a Rust web panel, SQLite and
+llama.cpp running **on your own server**. Student data never leaves your machine.
+
+- **Tiny image:** the llama.cpp engine and models are **downloaded automatically** on first run.
+- One container, no external services, no API keys.
+- **Document scanning:** take a photo from a phone or computer, run OCR, autofill fields, match a
+  student and add a portfolio entry.
+- **LLM comparison while scanning:** several models extract fields from the same document; results
+  and metrics are stored in the database for scan statistics.
+- **Custom table columns:** text, number, date and select fields; ready templates for a head
+  teacher, portfolio and contacts.
+- **Simple mode for head teachers** and a mobile-friendly UI: large controls, comfortable forms and
+  one switch to hide advanced sections.
+- Journal data beyond grades: **absences with reasons, portfolio (certificates, awards, thanks),
+  behaviour, school meals** — all of it goes into the AI analysis.
+- Student profile: **school, date of birth, address and family background**; family and custom
+  details appear in the table, student card and official characteristic.
+- **Official characteristic** with a separate document prompt and a separate **few-shot example**
+  field that is never mixed into the system prompt.
+- **Benchmarks:** compare installed models on one student review, characteristic or custom prompt;
+  answers side by side, speed, tokens, manual rating and CSV export.
+- **Statistics** with charts: grades, absences, portfolio, behaviour, meals, group comparison and
+  student rankings.
+- Multi-user: accounts in SQLite, per-user permissions and AI request limits.
+- Tables in and out: import CSV/JSON, export the table you are looking at.
+- Password login and fictional demo data included.
+
+Current version: **0.1.0**. Detailed documentation is in Russian in [`docs/README.md`](docs/README.md).
+
+## Quick start
+
+```bash
+git clone <repository-url> eduquery
+cd eduquery
+./install.sh                 # creates .env with a random admin password
+docker compose up -d
+```
+
+Open `http://localhost:8080` (port is `WEB_PORT` in `.env`) and log in with the credentials printed
+by `install.sh`.
+
+Run a prebuilt image:
+
+```bash
+docker run -d --name eduquery -p 8080:8080 -v "$PWD/data:/data" \
+  -e EDUQUERY_ADMIN_PASS=choose-a-password <registry>/eduquery:latest
+```
+
+## What happens on first run
+
+1. `data/eduquery.db` is created, filled with **fictional demo students** (if empty), and the first
+   administrator is created from `EDUQUERY_ADMIN_USER` / `EDUQUERY_ADMIN_PASS`.
+2. Baseline custom table columns and the OCR upload folder are created.
+3. After login the **"First run"** window offers to install:
+   - the **llama.cpp engine** (`llama-server`, ~25 MB from GitHub) — one button;
+   - a **language model** — one button downloads the recommended one and activates it.
+4. Progress is shown as a **progress bar at the top of the page**. Interrupted downloads resume
+   where they stopped.
+5. The first AI request loads the model into memory (seconds to minutes); after that it is fast.
+
+You can skip the window ("Later") and install later in the **Models** tab. Internet access to
+`github.com` (engine) and `huggingface.co` or a mirror (models) is required. Everything downloaded
+is stored in `./data` and survives container rebuilds and updates.
+
+The Docker image already includes `tesseract-ocr`, `tesseract-ocr-rus` and `tesseract-ocr-eng`. For
+local runs without Docker, install `tesseract` with the Russian language pack or set its path in
+`EDUQUERY_TESSERACT`. When OCR is unavailable, the UI explains it and lets you paste the document
+text manually.
+
+## How it works
+
+```
+ browser ──HTTP──► Electronic Zavuch / eduquery (Rust, axum) ──HTTP localhost──► llama-server (llama.cpp)
+                         │                                                        │
+                   SQLite + uploads (data/)                                  GGUF model (data/models/)
+```
+
+- `eduquery` is the only process you run. After installing the engine from the UI, it starts
+  `llama-server` as a child process on `127.0.0.1` with a random port and restarts it when the
+  model or context size changes.
+- Generation is streamed. If a weak model loops (repeats a line), the answer is cut off and flagged
+  with `loop_detected`.
+- Context is limited by `n_ctx`; shorten the input or raise the context for long reports.
+
+## Features
+
+| Section | What it does |
+|---|---|
+| Overview | Summary per group, activity trends |
+| Students | Table with grades, absences, portfolio, remarks, meals, school and custom columns; student card; manual records; profile |
+| Scan | Camera/gallery upload, OCR, manual text edits, field parsing, student match, add to portfolio, save school and a custom column; compare models on the same document, scan history and model statistics |
+| Statistics | Charts and counters: grade distribution, grades by subject, absences by reason and month, portfolio by kind and level, praises and remarks, meals, trends, group comparison, top-10 students |
+| AI analysis | Student review, official characteristic, compare two students, group overview, free-form question |
+| Benchmarks | Compare installed models on one task: answers side by side, tokens/s, duration, loop flag, 1–5 rating, history and CSV |
+| Columns | Create and edit custom table columns (`text`, `number`, `date`, `select`), templates, position and table visibility |
+| Import | Upload one or several CSV/JSON tables; optionally replace all current data |
+| Export | Download the current students table, all activity records, analysis history or benchmarks as CSV |
+| Users | Create accounts, set permissions and AI request limits (admins only) |
+| Models | GGUF catalog, download by URL, activation, deletion, resume interrupted downloads |
+| Settings | Simple mode, theme and accent; generation parameters, system prompt and few-shot example (advanced blocks require `models` and full mode) |
+
+### Scanning and model comparison
+
+- On a phone **"Take a photo"** opens the camera and **"Choose from gallery"** picks a file. On a
+  computer you can choose an image or paste text manually.
+- The server stores the image in `data/uploads/ocr/`, runs `tesseract` and parses the text into
+  document type, title/event, student name, school, class/group, level, result/place, subject,
+  date and comment. It matches a student by name, group and school.
+- Fields are editable; you can pick a student, save the school to their profile and optionally fill
+  one of your custom columns. **"Add to portfolio"** creates a record with `details.source = "ocr"`.
+- If `tesseract` is missing or fails, a readable message is shown and the text can be pasted and
+  parsed manually.
+- **"Compare models"** runs selected installed models sequentially on the same text using a
+  dedicated JSON field extraction prompt. Each model stores its fields, raw answer, status,
+  `parse_ok`, agreement with the current heuristic parser (`agreement`), tokens, speed, duration,
+  loop flag, manual 1–5 rating and a `used` flag. Fields from a chosen model can be applied to the
+  form before saving.
+- Every comparison call records metrics in `usage_metrics` with source `ocr_compare`. The tab shows
+  **model statistics** (calls, errors, JSON rate, speed, agreement, rating, usage) and **scan
+  history**.
+
+### Record types
+
+| Type | Fields |
+|---|---|
+| Homework / test / project (`Домашняя работа`, `Контрольная работа`, `Проект`) | subject, title, date, score / max score, status, minutes |
+| Grade (`Оценка`) | subject, grade 2–5, date |
+| Absence (`Пропуск`) | date, lessons missed, reason, excused (yes/no), subject |
+| Portfolio (`Портфолио`) | title, kind (certificate, award, thanks, diploma…), level (school … international), comment |
+| Behaviour (`Поведение`) | category (praise / remark / violation / neutral), comment |
+| Meals (`Питание`) | meal (breakfast / lunch), ate or not, payment form (free / reduced / paid) |
+
+All of this is added to the model context section by section; the default system prompt explains
+how to treat absences, portfolio levels, behaviour and meals and forbids inventing facts.
+
+### Simple mode and mobile UI
+
+- The **"Simple view"** switch is in the header and settings. For non-admin users simple mode is
+  enabled by default; the choice is stored in the browser.
+- Simple mode hides Benchmarks, Models, Users, advanced settings blocks and model comparison on the
+  scan screen. Overview, Students, Scan, Statistics, AI analysis and basic settings remain. The
+  Columns button stays available with the `import` permission.
+- On narrow screens the header and tabs wrap/scroll, tables scroll horizontally, inputs and buttons
+  are larger, and modals take the full screen.
+
+### Model catalog
+
+| Model | Size | Use |
+|---|---|---|
+| TinyStories 260K / 15M | 1–19 MB | smoke test only |
+| Gemma 3 270M Instruct | ~250 MB | bare minimum, weak Russian |
+| Qwen2.5 0.5B Instruct | ~490 MB | fast option for weak hardware |
+| Llama 3.2 1B Instruct | ~810 MB | reasonable balance |
+| Qwen2.5 1.5B Instruct | ~990 MB | best small model, needs ≥ 4 GB RAM |
+| GigaChat 3.1 Lightning (Q4_K_M) | ~6.5 GB | open Russian MoE model (10B total, 1.8B active); needs ≥ 8 GB RAM, set `EDUQUERY_MEMORY_LIMIT=10g` or more |
+| GigaChat 3 Lightning (Q6_K) | ~8.8 GB | same family, higher quality; needs ≥ 10 GB RAM, `EDUQUERY_MEMORY_LIMIT=12g` |
+
+The big GigaChat 3 (702B) is not in the catalog: it is a multi-part GGUF of 150+ GB. Any other
+**instruct GGUF** can be downloaded by direct link (Models → custom URL). Base models without a
+chat template will not work.
+
+## Users, permissions and limits
+
+Accounts live in SQLite. `EDUQUERY_ADMIN_USER` / `EDUQUERY_ADMIN_PASS` only create the **first**
+administrator when there are no users; manage accounts in the **Users** tab afterwards (passwords
+are Argon2 hashes; everyone can change their own password by clicking their name in the header).
+
+| Permission | Allows |
+|---|---|
+| `view` | Overview, students, cards, statistics, reading columns, scan history, benchmarks and models |
+| `analyze` | AI requests, including comparing models on a scan |
+| `import` | Import, demo data, journal records, student profile, OCR scan/parse/apply/delete and rating results, editing columns |
+| `export` | Download CSV |
+| `models` | Engine, download/activate/delete models, generation parameters, start/rate/delete benchmarks |
+| `users` | Manage users and write settings |
+
+- Role **admin** has every permission; role **user** has the checked ones.
+- **Limits** — maximum AI requests per rolling hour and rolling 24 hours (`0` = unlimited). When a
+  limit is hit the API answers `429` with a readable message. The Users tab shows current usage.
+- You cannot delete, disable or demote yourself, and the last active admin cannot be removed.
+
+## Tables: import and export
+
+- **Import** (Students tab): one or more `.csv` / `.json` files. Delimiter `,` or `;`, UTF-8 or
+  Windows-1251, decimal comma accepted (`8,5`). Tick *replace all current data* to wipe students,
+  activities and analyses first. **Download template** gives a CSV with an example row of every
+  record type.
+- **Columns and values are in Russian** (English aliases are accepted too): `ID ученика`, `ФИО`,
+  `Группа`, `Эл. почта`, `Дата рождения`, `Адрес`, `Семья`, `Школа`, `Тип записи`, `Предмет`,
+  `Название`, `Дата`, `Балл`, `Макс. балл`, `Оценка`, `Статус`, `Время, мин`,
+  `Пропущено уроков`, `Причина пропуска`, `Уважительная`, `Категория`, `Уровень / оплата`,
+  `Комментарий`. Custom column headers (title or key) are also read and exported.
+- **Export**: *Download table (CSV)* saves exactly the table on screen (current search, group
+  filter and sort), including school and custom columns; *Download all records* exports every
+  record in the same Russian format the importer reads, so a file can be edited in Excel and
+  uploaded back; the Analysis tab exports AI analysis history. Files are UTF-8 with BOM.
+- **Custom columns**: the Columns tab creates columns (`Text`, `Number`, `Date`, `Select`), configures
+  select options, default value, position and table visibility. Templates: `default` (baseline for
+  a head teacher, seeded on first run), `portfolio` (certificates, olympiads, projects,
+  volunteering), `contacts` (parent phone, class teacher, enrollment date).
+
+## Configuration (environment variables / `.env`)
+
+| Variable | Default | Description |
+|---|---|---|
+| `WEB_PORT` | `8080` | external panel port (compose) |
+| `EDUQUERY_ADMIN_USER` | `admin` | login of the first admin (created only on an empty user table) |
+| `EDUQUERY_ADMIN_PASS` | `admin` | password of the first admin — **change it!** |
+| `EDUQUERY_ALLOW_ANONYMOUS` | `false` | passwordless login (debugging only) |
+| `EDUQUERY_N_THREADS` | `0` | CPU threads, 0 = number of cores |
+| `EDUQUERY_N_CTX` | `8192` | model context size in tokens |
+| `EDUQUERY_ALLOW_REMOTE_DOWNLOAD` | `true` | allow installing the engine and downloading models |
+| `EDUQUERY_HF_MIRROR` | — | Hugging Face mirror for catalog downloads (e.g. `https://hf-mirror.com`) |
+| `EDUQUERY_ENGINE_VARIANT` | empty | llama.cpp build: empty = CPU, `vulkan` = GPU via Vulkan |
+| `EDUQUERY_ENGINE_URL` | — | direct `.tar.gz` link to a llama.cpp release (mirror), skips the GitHub API |
+| `EDUQUERY_LLAMA_SERVER` | — | path to your own `llama-server` |
+| `EDUQUERY_TESSERACT` | `tesseract` | path to the `tesseract` binary for OCR |
+| `EDUQUERY_TESSERACT_LANG` | `rus+eng` | OCR recognition languages |
+| `EDUQUERY_MEMORY_LIMIT` | `8g` | container memory limit (compose) |
+| `EDUQUERY_DATA_DIR` | `/data` | data directory |
+| `RUST_LOG` | `eduquery=info,warn` | log level |
+
+Offline mode: put `llama-server` (with all `.so` files from a llama.cpp release) into
+`data/engine/`, GGUF files into `data/models/` and set `EDUQUERY_ALLOW_REMOTE_DOWNLOAD=false`.
+
+## Data and backup
+
+All state lives in `./data`:
+
+```
+data/
+├── eduquery.db     # users, students, columns, scans, analysis history, settings, sessions
+├── models/         # downloaded GGUF files
+├── engine/         # downloaded llama.cpp
+└── uploads/ocr/    # scanned document images
+```
+
+Back up `data/eduquery.db` (preferably while the container is stopped) and, to keep scan images,
+the whole `data/uploads` folder. Update: `docker compose pull && docker compose up -d`.
+
+## API
+
+Auth: `POST /api/v1/login` → cookie or Bearer token. Missing permission → `403`, exceeded AI limit
+→ `429`. `POST /api/v1/import` accepts `?mode=replace`.
+
+```
+GET  /health                         liveness check (no auth)
+POST /api/v1/login | /logout         GET /api/v1/me      POST /api/v1/me/password
+GET/POST /api/v1/users               PUT/DELETE /api/v1/users/{id}      (permission: users)
+GET  /api/v1/export/students.csv?q=&group=&sort=   /activities.csv   /analyses.csv   (permission: export)
+GET  /api/v1/import/template.csv     POST /api/v1/students/{id}/records     DELETE /api/v1/records/{id}   (permission: import)
+GET  /api/v1/stats?group=            data for the Statistics tab
+GET  /api/v1/engine/status           POST /api/v1/engine/install        (install: models)
+GET  /api/v1/overview | /groups
+GET  /api/v1/students                /{id}  /{id}/context
+POST /api/v1/students/{id}/profile   edit student profile (permission: import)
+POST /api/v1/seed | /import          demo data / CSV/JSON import
+GET  /api/v1/models/catalog | /models | /models/status
+POST /api/v1/models/download | /download/custom | /activate
+DELETE /api/v1/models/{id}
+POST /api/v1/generate                free-form generation
+POST /api/v1/analyze/student | /compare | /overview | /ask | /characteristic
+GET/POST /api/v1/params              generation parameters, system prompt, few-shot example
+GET  /api/v1/benchmarks              history + real usage metrics
+POST /api/v1/benchmarks              start a comparison (permission: models)
+GET  /api/v1/benchmarks/status | /{id}
+POST /api/v1/benchmarks/results/{id}/rating
+DELETE /api/v1/benchmarks/{id}
+GET  /api/v1/benchmarks/export.csv   (permission: export)
+GET/POST /api/v1/columns             custom columns; GET for any auth, changes need import
+POST /api/v1/columns/templates       apply a column template (permission: import)
+PUT/DELETE /api/v1/columns/{id}      update/delete a column (permission: import)
+GET  /api/v1/ocr/status              tesseract availability
+POST /api/v1/ocr/recognize           upload image and run OCR (permission: import)
+POST /api/v1/ocr/parse               parse/edit text (permission: import)
+POST /api/v1/ocr/apply               add to portfolio, save school/custom value (permission: import)
+POST /api/v1/ocr/compare             compare models on a document (permission: analyze)
+GET  /api/v1/ocr/history             scan history
+GET  /api/v1/ocr/model-stats         per-model comparison statistics
+GET/DELETE /api/v1/ocr/scans/{id}    scan with results; delete (permission: import)
+GET  /api/v1/ocr/scans/{id}/image    scan image
+POST /api/v1/ocr/results/{id}/rating rate a model result 1–5 (permission: import)
+```
+
+See [`docs/API.md`](docs/API.md) for request/response details (in Russian).
+
+## Building from source
+
+```bash
+cargo build --release            # ~1 minute, no C++ to compile
+EDUQUERY_DATA_DIR=./data ./target/release/eduquery
+
+docker build -t <registry>/eduquery:latest .
+```
+
+Requires Rust ≥ 1.80. Layout: `src/llm.rs` — llama-server management, `src/server.rs` — HTTP API
+and permissions, `src/models.rs` — catalog and downloads, `src/bench.rs` — benchmarks and usage
+journal, `src/ocr.rs` — OCR, parsing and model comparison, `src/columns.rs` — custom columns,
+`src/users.rs` / `auth.rs` — accounts, permissions, limits and sessions, `src/admin_api.rs` —
+users, CSV export, engine, `src/students.rs` / `analysis.rs` / `labels.rs` — data, Russian labels
+and prompts, `web/assets/app.js`, `stats.js`, `ocr.js` — client logic and scanning, `web/` — the UI.
+
+## Troubleshooting
+
+- **"engine is not installed"** — click *Install* in the First-run window or on the Models tab.
+- **"no active model selected"** — download and activate a model in the Models section.
+- **Forgot the admin password** — stop the container, delete the `users` rows
+  (`sqlite3 data/eduquery.db "DELETE FROM users"`) and start again: the admin from
+  `EDUQUERY_ADMIN_*` is recreated.
+- **Engine did not download** — check access to github.com (the error is shown in the UI;
+  downloads resume after drops, and if the GitHub API is unreachable a pinned llama.cpp version is
+  fetched directly). Behind a slow/blocked network set `EDUQUERY_ENGINE_URL` to a mirror; see
+  `docker logs eduquery`.
+- **Catalog is empty** — log in and press *Refresh* on the Models tab; the catalog is cached in
+  `localStorage`, and the network request runs only after authentication. Behind a blocked Hugging
+  Face set `EDUQUERY_HF_MIRROR`.
+- **Download stopped midway** — open the Models tab: the model is shown as partially downloaded;
+  press *Resume* and the `.part` file continues from the current byte offset.
+- **Active model is lost after restart** — make sure the GGUF is still in `data/models`; on startup
+  the app reconciles files with the database and restores the saved `active_model_id`, otherwise it
+  selects the first available GGUF.
+- **llama-server exited on startup** — the model file is corrupt / not a GGUF, or there is not
+  enough RAM.
+- **Model outputs garbage or repeats itself** — use a larger model (1.5B), raise
+  `repeat_penalty`/DRY in Parameters, increase the context.
+- **HTTP 504 behind a reverse proxy** — AI requests can take minutes (model load + generation).
+  eduquery sends a keep-alive space every 10 s while the model works, so default proxy timeouts are
+  not hit; if you still get 504, raise `proxy_read_timeout` (nginx) to a few minutes. Note such
+  requests always answer `200`; a generation error arrives as `{"error": "..."}` in the body.
+- **OCR says tesseract is not installed** — Docker includes it; for local runs install
+  `tesseract-ocr` with Russian (`tesseract-ocr-rus`) or set `EDUQUERY_TESSERACT`. Until OCR is
+  available you can paste the document text manually and press "Parse text".
+- **Comparing models on a scan does nothing** — requires `analyze`, an installed engine and at
+  least one installed model; simple mode hides the comparison panel, switch to full view.
+- **Slow downloads inside Docker (works on the host)** — MTU mismatch: set `EDUQUERY_MTU` in
+  `.env` to your host MTU (`ip link`).
+- **Container killed for memory** — raise `EDUQUERY_MEMORY_LIMIT` or use a smaller model.
+
+## License
+
+MIT

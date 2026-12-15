@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# eduquery — быстрая установка.
+# Электронный Завуч (eduquery) — быстрая установка.
 #
 #   ./install.sh
 #   docker compose up -d --build
@@ -38,6 +38,8 @@ EDUQUERY_N_CTX=8192
 EDUQUERY_ALLOW_REMOTE_DOWNLOAD=true
 EDUQUERY_ALLOW_ANONYMOUS=false
 EDUQUERY_MEMORY_LIMIT=8g
+EDUQUERY_TESSERACT=tesseract
+EDUQUERY_TESSERACT_LANG=rus+eng
 RUST_LOG=eduquery=info,warn
 EOF
 

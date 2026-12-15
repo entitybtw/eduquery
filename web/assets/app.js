@@ -25,6 +25,10 @@ const state = {
   prevDl: {},
   theme: localStorage.getItem('eq-theme') || 'dark',
   accent: localStorage.getItem('eq-accent') || '#7a9db8',
+  columns: [],
+  columnTemplates: [],
+  editColumnId: null,
+  simpleMode: false,
 };
 
 // ─────────────────────────────── Утилиты ───────────────────────────────
@@ -155,7 +159,8 @@ function setOutput(el, text, loopDetected) {
 
 // ─────────────────────────────── Вкладки ───────────────────────────────
 
-const TABS = ['dashboard', 'students', 'stats', 'analyze', 'benchmarks', 'models', 'settings', 'users'];
+const TABS = ['dashboard', 'students', 'ocr', 'stats', 'analyze', 'benchmarks', 'models', 'settings', 'users'];
+const SIMPLE_HIDDEN_TABS = ['benchmarks', 'models', 'users'];
 
 function can(perm) {
   const a = state.me && state.me.account;
@@ -163,19 +168,53 @@ function can(perm) {
   return a.role === 'admin' || (a.perms || []).includes(perm);
 }
 
-const TAB_PERM = { dashboard: 'view', students: 'view', stats: 'view', analyze: 'analyze', benchmarks: 'view', models: null, settings: 'models', users: 'users' };
+function isAdmin() {
+  return !!(state.me && state.me.account && state.me.account.role === 'admin');
+}
+
+const TAB_PERM = { dashboard: 'view', students: 'view', ocr: 'import', stats: 'view', analyze: 'analyze', benchmarks: 'view', models: null, settings: null, users: 'users' };
 
 function tabAllowed(t) {
   const need = TAB_PERM[t];
   return need === null || can(need);
 }
 
+function initSimpleMode() {
+  const stored = localStorage.getItem('eq-simple');
+  state.simpleMode = stored === null ? !isAdmin() : stored === '1';
+  applySimpleMode();
+}
+
+function applySimpleMode() {
+  document.body.classList.toggle('simple', !!state.simpleMode);
+  const btn = $('simpleToggle');
+  if (btn) btn.textContent = state.simpleMode ? 'Обычный вид' : 'Простой вид';
+  const cb = $('setSimple');
+  if (cb) cb.checked = !!state.simpleMode;
+}
+
+function toggleSimple(value) {
+  state.simpleMode = value === undefined ? !state.simpleMode : !!value;
+  localStorage.setItem('eq-simple', state.simpleMode ? '1' : '0');
+  applySimpleMode();
+  applyPerms();
+  const active = document.querySelector('.ntb.a');
+  const cur = active && active.dataset.tab;
+  if (state.simpleMode && cur && SIMPLE_HIDDEN_TABS.includes(cur)) {
+    const first = TABS.find((t) => tabAllowed(t) && !SIMPLE_HIDDEN_TABS.includes(t) && t !== 'users');
+    if (first) tab(first);
+  }
+}
+
 function applyPerms() {
   document.querySelectorAll('.ntb').forEach((b) => {
-    b.style.display = tabAllowed(b.dataset.tab) ? '' : 'none';
+    const t = b.dataset.tab;
+    const hiddenSimple = state.simpleMode && SIMPLE_HIDDEN_TABS.includes(t);
+    b.style.display = tabAllowed(t) && !hiddenSimple ? '' : 'none';
   });
   document.querySelectorAll('[data-perm]').forEach((el) => {
-    el.style.display = can(el.dataset.perm) ? '' : 'none';
+    const hiddenSimple = state.simpleMode && el.classList.contains('adv-only');
+    el.style.display = can(el.dataset.perm) && !hiddenSimple ? '' : 'none';
   });
 }
 
@@ -188,6 +227,7 @@ function tab(name) {
   });
   if (name === 'dashboard') loadOverview();
   if (name === 'students') loadStudents();
+  if (name === 'ocr') { loadStudents(); loadOcr(); }
   if (name === 'stats') loadStats();
   if (name === 'analyze') { loadStudents(); syncStudentSelects(); }
   if (name === 'benchmarks') { loadStudents(); loadBench(); }
@@ -254,9 +294,12 @@ async function boot() {
   state.activeModel = me.active_model || '';
   updateActiveLabel();
   renderMeBox();
+  initSimpleMode();
   applyPerms();
 
-  const first = TABS.find((t) => tabAllowed(t) && (t !== 'users'));
+  const visible = TABS.filter((t) => tabAllowed(t) && !(state.simpleMode && SIMPLE_HIDDEN_TABS.includes(t)) && t !== 'users');
+  const fallback = TABS.filter((t) => tabAllowed(t) && t !== 'users');
+  const first = visible[0] || fallback[0];
   tab(can('view') ? 'dashboard' : (first || 'models'));
   if (can('view')) await loadOverview();
   await loadCatalog();
@@ -358,8 +401,15 @@ async function loadStudents() {
   const g = encodeURIComponent($('fGroup').value);
   const s = encodeURIComponent($('fSort').value);
   try {
-    const r = await api(`/api/v1/students?q=${q}&group=${g}&sort=${s}`);
+    const [r, colRes] = await Promise.all([
+      api(`/api/v1/students?q=${q}&group=${g}&sort=${s}`),
+      api('/api/v1/columns').catch(() => null),
+    ]);
     state.students = r.students || [];
+    if (colRes && Array.isArray(colRes.columns)) {
+      state.columns = colRes.columns;
+      state.columnTemplates = colRes.templates || [];
+    }
 
     // Группы для фильтра (загружаем один раз и кешируем опции).
     if (!$('fGroup').dataset.loaded) {
@@ -373,26 +423,34 @@ async function loadStudents() {
       sel.dataset.loaded = '1';
     }
 
+    const customCols = (state.columns || []).filter((c) => c.show_in_table);
     if (!state.students.length) {
       $('studentsList').innerHTML = '<div class="empty">Ученики не найдены. Сгенерируйте демо-данные или импортируйте файл.</div>';
     } else {
-      $('studentsList').innerHTML = `<div class="list"><table>
+      $('studentsList').innerHTML = `<div class="list table-wrap"><table>
         <thead><tr>
-          <th>Ученик</th><th>Группа</th>
+          <th>Ученик</th><th>Группа</th><th>Школа</th>
           <th class="num" title="Средняя оценка">Оценка</th><th class="num">Результат</th>
           <th class="num" title="Пропущено уроков (без уважительной причины)">Пропуски</th>
           <th class="num">Портфолио</th><th class="num" title="Замечания и нарушения">Замечания</th>
-          <th class="num" title="Доля дней, когда питался">Питание</th><th>Семья</th><th>Последняя</th><th></th>
+          <th class="num" title="Доля дней, когда питался">Питание</th>
+          ${customCols.map((c) => `<th title="${esc(c.key)}">${esc(c.title)}</th>`).join('')}
+          <th>Семья</th><th>Последняя</th><th></th>
         </tr></thead><tbody>` +
         state.students.map((s) => `<tr>
           <td><b>${esc(s.full_name)}</b><br><span class="mono">${esc(s.external_id)}</span></td>
           <td>${esc(s.group_name) || '—'}</td>
+          <td class="family-cell" title="${esc(s.school || '')}">${esc(s.school || '—')}</td>
           <td class="num">${s.avg_grade != null ? (Math.round(s.avg_grade * 10) / 10).toString().replace('.', ',') : '—'}</td>
           <td class="num">${pct(s.avg_ratio)}</td>
           <td class="num">${s.absences}${s.absences_unexcused ? ` <span class="muted">(${s.absences_unexcused})</span>` : ''}</td>
           <td class="num">${s.portfolio}</td>
           <td class="num">${s.remarks}</td>
           <td class="num">${s.meals ? Math.round((s.meals_eaten / s.meals) * 100) + '%' : '—'}</td>
+          ${customCols.map((c) => {
+            const v = (s.custom && s.custom[c.key]) || '';
+            return `<td class="custom-cell" title="${esc(v)}">${esc(v || '—')}</td>`;
+          }).join('')}
           <td class="family-cell" title="${esc([s.birth_date, s.address, s.family].filter(Boolean).join(' · '))}">${esc(s.family || '—')}</td>
           <td class="muted">${esc(fmtDate(s.last_activity))}</td>
           <td style="text-align:right;white-space:nowrap">
@@ -402,6 +460,7 @@ async function loadStudents() {
         </tr>`).join('') + '</tbody></table></div>';
     }
     syncStudentSelects();
+    if (typeof syncOcrColumns === 'function') syncOcrColumns();
   } catch (e) {
     toast('Ошибка загрузки учеников: ' + e.message, 'err');
   }
@@ -417,12 +476,19 @@ function syncStudentSelects() {
     el.innerHTML = opts;
     if (cur && state.students.some((s) => String(s.id) === cur)) el.value = cur;
   });
+  const ocrSel = $('ocrStudent');
+  if (ocrSel) {
+    const cur = ocrSel.value;
+    ocrSel.innerHTML = '<option value="">— выберите ученика —</option>' + opts;
+    if (cur && state.students.some((s) => String(s.id) === cur)) ocrSel.value = cur;
+  }
   // Для сравнения по умолчанию — разные ученики.
   const a = $('anA'), b = $('anB');
   if (a && b && state.students.length > 1) {
     if (!a.value) a.value = state.students[0].id;
     if (!b.value || b.value === a.value) b.value = state.students[1].id;
   }
+  if (typeof onStudentSelectsSynced === 'function') onStudentSelectsSynced();
 }
 
 async function openStudent(id) {
@@ -446,6 +512,7 @@ async function openStudent(id) {
     </div>`;
 
     const famRows = [];
+    if (s.school) famRows.push(['Школа', s.school]);
     if (s.birth_date) famRows.push(['Дата рождения', s.birth_date]);
     if (s.address) famRows.push(['Адрес', s.address]);
     if (s.family) famRows.push(['Семья и быт', s.family]);
@@ -453,8 +520,15 @@ async function openStudent(id) {
       <span>Семья и быт</span>${can('import') ? `<button class="b b-sm" onclick="openProfile(${s.id})">Изменить профиль</button>` : ''}</div>`;
     html += famRows.length
       ? `<dl class="kv family-kv">` + famRows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('') + '</dl>'
-      : '<div class="muted">Сведения не заполнены. Добавьте дату рождения, адрес и информацию о семье.</div>';
+      : '<div class="muted">Сведения не заполнены. Добавьте школу, дату рождения, адрес и информацию о семье.</div>';
     html += '</div>';
+
+    const customRows = Object.entries(s.custom || {}).filter(([, v]) => v && String(v).trim());
+    if (customRows.length) {
+      const titles = s.custom_titles || {};
+      html += `<div class="sec"><div class="sec-t">Дополнительные сведения</div><dl class="kv family-kv">` +
+        customRows.map(([k, v]) => `<dt>${esc(titles[k] || k)}</dt><dd>${esc(v)}</dd>`).join('') + '</dl></div>';
+    }
 
     if (d.strengths.length) {
       html += `<div class="sec"><div class="sec-t">Сильные стороны</div><ul>` +
@@ -543,13 +617,22 @@ async function openProfile(id) {
     const d = await api('/api/v1/students/' + sid);
     const s = d.summary;
     profileStudentId = s.id;
+    if (!state.columns.length) {
+      try {
+        const c = await api('/api/v1/columns');
+        state.columns = c.columns || [];
+        state.columnTemplates = c.templates || [];
+      } catch { /* столбцы необязательны для профиля */ }
+    }
     $('pfName').value = s.full_name || '';
     $('pfGroup').value = s.group_name || '';
+    $('pfSchool').value = s.school || '';
     $('pfGrade').value = s.grade != null ? s.grade : '';
     $('pfBirth').value = s.birth_date || '';
     $('pfEmail').value = s.email || '';
     $('pfAddress').value = s.address || '';
     $('pfFamily').value = s.family || '';
+    renderProfileCustom(s.custom || {});
     $('pfMsg').textContent = '';
     $('mProfile').classList.add('on');
   } catch (e) {
@@ -559,15 +642,47 @@ async function openProfile(id) {
 
 function closeProfile() { $('mProfile').classList.remove('on'); }
 
+function renderProfileCustom(values) {
+  const box = $('pfCustom');
+  if (!box) return;
+  const cols = state.columns || [];
+  if (!cols.length) { box.innerHTML = ''; return; }
+  box.innerHTML = `<div class="sec-t" style="margin-top:4px">Дополнительные сведения</div><div class="form-grid">` +
+    cols.map((c) => {
+      const val = values[c.key] || '';
+      const attrs = `data-col-key="${esc(c.key)}"`;
+      let input;
+      if (c.kind === 'select') {
+        const opts = (c.options || []).slice();
+        if (val && !opts.includes(val)) opts.push(val);
+        input = `<select ${attrs}>` + (val ? '' : '<option value="">— не указано —</option>') +
+          opts.map((o) => `<option value="${esc(o)}" ${o === val ? 'selected' : ''}>${esc(o)}</option>`).join('') + '</select>';
+      } else if (c.kind === 'date') {
+        input = `<input type="date" ${attrs} value="${esc(val)}">`;
+      } else if (c.kind === 'number') {
+        input = `<input type="number" step="any" ${attrs} value="${esc(val)}">`;
+      } else {
+        input = `<input ${attrs} value="${esc(val)}">`;
+      }
+      return `<div class="fg"><label>${esc(c.title)}</label>${input}</div>`;
+    }).join('') + '</div>';
+}
+
 async function saveProfile() {
   if (!profileStudentId) return;
+  const custom = {};
+  document.querySelectorAll('#pfCustom [data-col-key]').forEach((el) => {
+    custom[el.dataset.colKey] = el.value.trim();
+  });
   const body = {
     full_name: $('pfName').value.trim(),
     group_name: $('pfGroup').value.trim(),
+    school: $('pfSchool').value.trim(),
     email: $('pfEmail').value.trim(),
     birth_date: $('pfBirth').value.trim(),
     address: $('pfAddress').value.trim(),
     family: $('pfFamily').value.trim(),
+    custom,
   };
   const g = Math.round(+$('pfGrade').value || 0);
   if (g >= 1 && g <= 11) body.grade = g;
@@ -1433,6 +1548,171 @@ async function deleteBench(id) {
   }
 }
 
+// ─────────────────────────────── Пользовательские столбцы ───────────────────────────────
+
+const COLUMN_KINDS = { text: 'Текст', number: 'Число', date: 'Дата', select: 'Список' };
+
+async function loadColumns() {
+  try {
+    const c = await api('/api/v1/columns');
+    state.columns = c.columns || [];
+    state.columnTemplates = c.templates || [];
+    return true;
+  } catch (e) {
+    toast('Ошибка загрузки столбцов: ' + e.message, 'err');
+    return false;
+  }
+}
+
+function openColumns() {
+  if (!can('import')) { toast('Нет прав для изменения столбцов', 'err'); return; }
+  resetColumnForm();
+  loadColumns().then(() => {
+    renderColumnsModal();
+    $('mColumns').classList.add('on');
+  });
+}
+
+function closeColumns() {
+  $('mColumns').classList.remove('on');
+  resetColumnForm();
+  loadStudents();
+}
+
+function renderColumnsModal() {
+  const tpl = $('colTemplate');
+  if (tpl) {
+    const cur = tpl.value;
+    tpl.innerHTML = (state.columnTemplates || []).map((t) =>
+      `<option value="${esc(t.id)}">${esc(t.name)}</option>`).join('');
+    if (cur && (state.columnTemplates || []).some((t) => t.id === cur)) tpl.value = cur;
+  }
+  const box = $('columnsList');
+  if (!box) return;
+  if (!(state.columns || []).length) {
+    box.innerHTML = '<div class="empty">Своих столбцов пока нет. Добавьте столбец ниже или выберите готовый шаблон.</div>';
+    return;
+  }
+  box.innerHTML = `<div class="list table-wrap"><table>
+    <thead><tr><th>Столбец</th><th>Тип</th><th>Варианты / по умолчанию</th><th class="num">Позиция</th><th>В таблице</th><th></th></tr></thead>
+    <tbody>` + state.columns.map((c) => `<tr>
+      <td><b>${esc(c.title)}</b><div class="muted mono">${esc(c.key)}</div></td>
+      <td>${esc(COLUMN_KINDS[c.kind] || c.kind)}</td>
+      <td>${esc((c.options || []).join(', ') || '—')}${c.default_value ? `<div class="muted">по умолчанию: ${esc(c.default_value)}</div>` : ''}</td>
+      <td class="num">${c.position}</td>
+      <td>${c.show_in_table ? '<span class="tag tag-ok">да</span>' : '<span class="tag">нет</span>'}</td>
+      <td style="text-align:right;white-space:nowrap">
+        <button class="b b-sm" onclick="editColumn(${c.id})">Изменить</button>
+        <button class="b b-sm b-r" onclick="deleteColumn(${c.id})">Удалить</button>
+      </td>
+    </tr>`).join('') + '</tbody></table></div>';
+}
+
+function columnKindChanged() {
+  const box = $('colOptionsBox');
+  if (box) box.style.display = $('colKind').value === 'select' ? '' : 'none';
+}
+
+function resetColumnForm() {
+  state.editColumnId = null;
+  if (!$('colTitle')) return;
+  $('colTitle').value = '';
+  $('colKind').value = 'text';
+  $('colOptions').value = '';
+  $('colDefault').value = '';
+  $('colPos').value = '';
+  $('colShow').checked = true;
+  $('colFormTitle').textContent = 'Новый столбец';
+  $('colSaveBtn').textContent = 'Добавить столбец';
+  $('colMsg').textContent = '';
+  $('colMsg').className = 'output';
+  columnKindChanged();
+}
+
+function editColumn(id) {
+  const c = (state.columns || []).find((x) => x.id === id);
+  if (!c) return;
+  state.editColumnId = id;
+  $('colTitle').value = c.title || '';
+  $('colKind').value = c.kind || 'text';
+  $('colOptions').value = (c.options || []).join(', ');
+  $('colDefault').value = c.default_value || '';
+  $('colPos').value = c.position != null ? c.position : '';
+  $('colShow').checked = !!c.show_in_table;
+  $('colFormTitle').textContent = 'Изменить столбец: ' + c.title;
+  $('colSaveBtn').textContent = 'Сохранить изменения';
+  $('colMsg').textContent = '';
+  $('colMsg').className = 'output';
+  columnKindChanged();
+  $('colTitle').focus();
+}
+
+async function saveColumn() {
+  const title = $('colTitle').value.trim();
+  if (!title) { toast('Введите название столбца', 'err'); return; }
+  const kind = $('colKind').value;
+  const options = $('colOptions').value.split(',').map((x) => x.trim()).filter(Boolean);
+  const posRaw = $('colPos').value.trim();
+  const body = {
+    title,
+    kind,
+    options: kind === 'select' ? options : [],
+    default_value: $('colDefault').value.trim(),
+    show_in_table: $('colShow').checked,
+  };
+  if (posRaw !== '') body.position = Math.round(+posRaw) || 0;
+  try {
+    if (state.editColumnId) {
+      await api('/api/v1/columns/' + state.editColumnId, { method: 'PUT', body });
+    } else {
+      await api('/api/v1/columns', { method: 'POST', body });
+    }
+    await loadColumns();
+    renderColumnsModal();
+    resetColumnForm();
+    $('colMsg').innerHTML = '<span style="color:var(--ok)">Столбец сохранён.</span>';
+    toast('Столбец сохранён', 'ok');
+    if (typeof syncOcrColumns === 'function') syncOcrColumns();
+  } catch (e) {
+    $('colMsg').className = 'output';
+    $('colMsg').innerHTML = '<span style="color:var(--bad)">' + esc(e.message) + '</span>';
+  }
+}
+
+async function deleteColumn(id) {
+  const c = (state.columns || []).find((x) => x.id === id);
+  if (!c) return;
+  if (!confirm(`Удалить столбец «${c.title}»? Значения этого столбца у учеников тоже будут удалены.`)) return;
+  try {
+    await api('/api/v1/columns/' + id, { method: 'DELETE' });
+    if (state.editColumnId === id) resetColumnForm();
+    await loadColumns();
+    renderColumnsModal();
+    toast('Столбец удалён', 'ok');
+    if (typeof syncOcrColumns === 'function') syncOcrColumns();
+  } catch (e) {
+    toast('Ошибка: ' + e.message, 'err');
+  }
+}
+
+async function applyColumnTemplate() {
+  const template = $('colTemplate').value;
+  if (!template) return;
+  try {
+    const r = await api('/api/v1/columns/templates', { method: 'POST', body: { template } });
+    state.columns = r.columns || state.columns;
+    renderColumnsModal();
+    $('colMsg').innerHTML = r.added && r.added.length
+      ? `<span style="color:var(--ok)">Добавлено столбцов: ${r.added.length}.</span>`
+      : '<span class="muted">Все столбцы этого шаблона уже есть.</span>';
+    toast('Шаблон применён', 'ok');
+    if (typeof syncOcrColumns === 'function') syncOcrColumns();
+  } catch (e) {
+    $('colMsg').className = 'output';
+    $('colMsg').innerHTML = '<span style="color:var(--bad)">' + esc(e.message) + '</span>';
+  }
+}
+
 // ─────────────────────────────── Старт ───────────────────────────────
 
 document.addEventListener('DOMContentLoaded', async () => {
@@ -1447,7 +1727,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (e.target === $('mProfile')) closeProfile();
   });
 
-  ['mUser', 'mPass', 'mSetup', 'mPartials'].forEach((id) => {
+  ['mUser', 'mPass', 'mSetup', 'mPartials', 'mColumns'].forEach((id) => {
     $(id).addEventListener('click', (e) => { if (e.target === $(id)) $(id).classList.remove('on'); });
   });
   $('mStopDownload').addEventListener('click', (e) => {

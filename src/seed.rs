@@ -9,9 +9,15 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use rusqlite::params;
 
+use crate::columns;
 use crate::db::Db;
 
 const GROUPS: &[&str] = &["ИП-21", "ИП-22", "БИТ-21", "БИТ-22", "ПО-23"];
+const SCHOOLS: &[&str] = &[
+    "МБОУ «Школа № 12 г. Примерска»",
+    "ГБОУ «Гимназия № 3 г. Примерска»",
+    "МАОУ «Лицей № 5 г. Примерска»",
+];
 const SUBJECTS: &[&str] = &[
     "Математика",
     "Физика",
@@ -131,12 +137,14 @@ pub fn seed(db: &Db) -> Result<usize> {
             sibling
         );
 
+        let school = SCHOOLS[rng.gen_range(0..SCHOOLS.len())];
         conn.execute(
-            "INSERT INTO students(external_id, full_name, group_name, email, grade, birth_date, address, family)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![external_id, full_name, group, email, grade, birth_date, address, family],
+            "INSERT INTO students(external_id, full_name, group_name, email, grade, birth_date, address, family, school)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![external_id, full_name, group, email, grade, birth_date, address, family, school],
         )?;
         let student_id = conn.last_insert_rowid();
+        let _ = columns::apply_defaults_conn(&conn, student_id);
 
         let n_tasks = rng.gen_range(8..26);
         for t in 0..n_tasks {

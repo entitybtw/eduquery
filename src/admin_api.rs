@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
 
+use crate::columns;
 use crate::server::AppState;
 use crate::students;
 use crate::users::{self, NewUser, User, UserPatch};
@@ -203,15 +204,20 @@ pub async fn export_students(
         Ok(l) => l,
         Err(e) => return err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
     };
-    let mut rows = vec![header(&[
-        "ID ученика", "ФИО", "Группа", "Эл. почта", "Дата рождения", "Адрес", "Семья",
+    let cols = columns::list_columns(&state.db).unwrap_or_default();
+    let mut head: Vec<String> = header(&[
+        "ID ученика", "ФИО", "Группа", "Эл. почта", "Дата рождения", "Адрес", "Семья", "Школа",
         "Курс", "Записей", "Средний балл",
         "Успеваемость, %", "Средняя оценка", "Пропущено уроков", "Из них без уважит. причины",
         "Записей в портфолио", "Поощрений", "Замечаний и нарушений", "Питался, % дней",
         "Время, мин", "Последняя активность",
-    ])];
+    ]);
+    for c in &cols {
+        head.push(c.title.clone());
+    }
+    let mut rows = vec![head];
     for s in list {
-        rows.push(vec![
+        let mut row = vec![
             s.external_id,
             s.full_name,
             s.group_name,
@@ -219,6 +225,7 @@ pub async fn export_students(
             s.birth_date,
             s.address,
             s.family,
+            s.school,
             opt(s.grade),
             s.activities.to_string(),
             num(s.avg_score),
@@ -232,7 +239,11 @@ pub async fn export_students(
             if s.meals > 0 { num(Some((s.meals_eaten as f64 / s.meals as f64 * 1000.0).round() / 10.0)) } else { String::new() },
             num(s.total_minutes.map(|v| v.round())),
             s.last_activity.map(|d| date_out(&d)).unwrap_or_default(),
-        ]);
+        ];
+        for c in &cols {
+            row.push(s.custom.get(&c.key).cloned().unwrap_or_default());
+        }
+        rows.push(row);
     }
     csv_response("ученики", rows)
 }
@@ -311,10 +322,23 @@ pub async fn export_activities(
 }
 
 /// Пустой шаблон для импорта с примерами каждого типа записи.
-pub async fn import_template() -> Response {
-    let r = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+pub async fn import_template(State(state): State<Arc<AppState>>) -> Response {
+    let cols = columns::list_columns(&state.db).unwrap_or_default();
+    let mut head: Vec<String> = RECORD_COLUMNS.iter().map(|s| s.to_string()).collect();
+    head.push("Школа".to_string());
+    for c in &cols {
+        head.push(c.title.clone());
+    }
+    let r = |v: &[&str]| -> Vec<String> {
+        let mut row: Vec<String> = v.iter().map(|s| s.to_string()).collect();
+        row.push("МБОУ «Школа № 12 г. Примерска»".to_string());
+        for _ in &cols {
+            row.push(String::new());
+        }
+        row
+    };
     let rows = vec![
-        header(RECORD_COLUMNS),
+        head,
         r(&["1001", "Иванов Иван", "7А", "", "Домашняя работа", "Математика", "Дроби, упр. 12", "2026-09-14", "8", "10", "", "выполнено вовремя", "35", "", "", "", "", "", ""]),
         r(&["1001", "Иванов Иван", "7А", "", "Контрольная работа", "Алгебра", "Контрольная №1", "2026-09-20", "17", "20", "", "выполнено вовремя", "40", "", "", "", "", "", ""]),
         r(&["1001", "Иванов Иван", "7А", "", "Оценка", "Математика", "", "2026-09-21", "", "", "5", "", "", "", "", "", "", "", ""]),

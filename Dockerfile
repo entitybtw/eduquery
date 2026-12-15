@@ -26,10 +26,12 @@ RUN cargo clean -p eduquery \
 # bookworm: glibc совместим с готовыми сборками llama.cpp (ubuntu-x64/arm64).
 FROM debian:bookworm-slim
 
-# libgomp1/libstdc++6/libssl3 нужны скачиваемому llama-server.
+# libgomp1/libstdc++6/libssl3 нужны скачиваемому llama-server,
+# tesseract — для OCR-сканирования грамот и документов.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates curl tzdata libgomp1 libstdc++6 libssl3 \
+        tesseract-ocr tesseract-ocr-rus tesseract-ocr-eng \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=build /src/target/release/eduquery /usr/local/bin/eduquery
@@ -38,7 +40,9 @@ COPY --from=build /src/web /opt/eduquery/web
 # /data: БД, модели и скачанный движок.
 ENV EDUQUERY_DATA_DIR=/data \
     EDUQUERY_HOST=0.0.0.0 \
-    EDUQUERY_PORT=8080
+    EDUQUERY_PORT=8080 \
+    EDUQUERY_TESSERACT=tesseract \
+    EDUQUERY_TESSERACT_LANG=rus+eng
 VOLUME ["/data"]
 WORKDIR /opt/eduquery
 EXPOSE 8080

@@ -4,7 +4,9 @@ use anyhow::{Context, Result};
 use rusqlite::{params, params_from_iter, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::{BTreeMap, HashMap};
 
+use crate::columns;
 use crate::db::Db;
 
 /// Краткая карточка ученика в списке.
@@ -22,6 +24,12 @@ pub struct StudentSummary {
     pub address: String,
     /// Сведения о семье: родители, братья и сёстры, особенности воспитания.
     pub family: String,
+    /// Учебное заведение.
+    pub school: String,
+    /// Значения пользовательских столбцов (ключ столбца → значение).
+    pub custom: BTreeMap<String, String>,
+    /// Подписи пользовательских столбцов (ключ → название).
+    pub custom_titles: BTreeMap<String, String>,
     pub activities: i64,
     pub avg_score: Option<f64>,
     pub avg_ratio: Option<f64>,
@@ -181,7 +189,8 @@ const SUMMARY_SELECT: &str = "SELECT s.id, s.external_id, s.full_name, s.group_n
     (SELECT COUNT(*) FROM activities a WHERE a.student_id = s.id AND a.kind = 'behavior' AND a.category = 'Поощрение') AS praises,
     (SELECT COUNT(*) FROM activities a WHERE a.student_id = s.id AND a.kind = 'behavior' AND a.category IN ('Замечание','Нарушение')) AS remarks,
     (SELECT COUNT(*) FROM activities a WHERE a.student_id = s.id AND a.kind = 'meal') AS meals,
-    (SELECT COUNT(*) FROM activities a WHERE a.student_id = s.id AND a.kind = 'meal' AND a.status = 'ate') AS meals_eaten
+    (SELECT COUNT(*) FROM activities a WHERE a.student_id = s.id AND a.kind = 'meal' AND a.status = 'ate') AS meals_eaten,
+    s.school
     FROM students s";
 
 fn map_summary(r: &Row<'_>) -> rusqlite::Result<StudentSummary> {
@@ -195,6 +204,9 @@ fn map_summary(r: &Row<'_>) -> rusqlite::Result<StudentSummary> {
         birth_date: r.get(6)?,
         address: r.get(7)?,
         family: r.get(8)?,
+        school: r.get(22)?,
+        custom: BTreeMap::new(),
+        custom_titles: BTreeMap::new(),
         activities: r.get(9)?,
         avg_score: r.get(10)?,
         avg_ratio: r.get(11)?,
@@ -222,9 +234,14 @@ pub fn get_student(db: &Db, id: i64) -> Result<Option<StudentDetail>> {
         )
         .optional()?;
 
-    let Some(summary) = summary else {
+    let Some(mut summary) = summary else {
         return Ok(None);
     };
+    summary.custom = columns::values_for_student_conn(&conn, id)?;
+    summary.custom_titles = columns::list_columns_conn(&conn)?
+        .into_iter()
+        .map(|c| (c.key, c.title))
+        .collect();
 
     let by_subject: Vec<SubjectStat> = {
         let mut stmt = conn.prepare(
@@ -463,10 +480,10 @@ pub fn list_students(
     if !query.is_empty() {
         sql.push_str(
             " AND (s.full_name LIKE ? OR s.external_id LIKE ? OR s.group_name LIKE ? \
-             OR s.family LIKE ? OR s.address LIKE ?)",
+             OR s.family LIKE ? OR s.address LIKE ? OR s.school LIKE ?)",
         );
         let like = format!("%{query}%");
-        for _ in 0..5 {
+        for _ in 0..6 {
             args.push(Box::new(like.clone()));
         }
     }
@@ -486,7 +503,17 @@ pub fn list_students(
 
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(args.iter()), map_summary)?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    let mut list = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    let values = columns::all_values_conn(&conn)?;
+    let titles: BTreeMap<String, String> = columns::list_columns_conn(&conn)?
+        .into_iter()
+        .map(|c| (c.key, c.title))
+        .collect();
+    for s in &mut list {
+        s.custom = values.get(&s.id).cloned().unwrap_or_default();
+        s.custom_titles = titles.clone();
+    }
+    Ok(list)
 }
 
 /// Список групп.
@@ -740,6 +767,8 @@ pub struct ImportRow {
     pub address: Option<String>,
     #[serde(default, alias = "family", alias = "семья", alias = "состав_семьи", alias = "сведения_о_семье", alias = "семья_ученика", alias = "родители")]
     pub family: Option<String>,
+    #[serde(default, alias = "school", alias = "школа", alias = "учебное_заведение", alias = "образовательная_организация", alias = "образовательное_учреждение")]
+    pub school: Option<String>,
     #[serde(default, alias = "subject", alias = "course", alias = "предмет", alias = "дисциплина")]
     pub subject: Option<String>,
     #[serde(default, alias = "title", alias = "task", alias = "название", alias = "задание", alias = "тема", alias = "наименование")]
@@ -851,6 +880,7 @@ pub fn import_csv(db: &Db, content: &str) -> Result<ImportResult> {
         for (h, v) in headers.iter().zip(rec.iter()) {
             map.insert(crate::labels::norm_header(h), Value::String(v.to_string()));
         }
+        let custom = columns::map_headers_to_keys(db, &map).unwrap_or_default();
         let row: ImportRow = match serde_json::from_value(Value::Object(map)) {
             Ok(r) => r,
             Err(e) => {
@@ -858,7 +888,7 @@ pub fn import_csv(db: &Db, content: &str) -> Result<ImportResult> {
                 continue;
             }
         };
-        import_one(db, &row, idx + 2, &mut result);
+        import_one(db, &row, &custom, idx + 2, &mut result);
     }
 
     Ok(result)
@@ -875,18 +905,25 @@ pub fn import_json(db: &Db, text: &str) -> Result<ImportResult> {
             .into_iter()
             .map(|(k, v)| (crate::labels::norm_header(&k), v))
             .collect();
+        let custom = columns::map_headers_to_keys(db, &map).unwrap_or_default();
         match serde_json::from_value::<ImportRow>(Value::Object(map)) {
-            Ok(row) => import_one(db, &row, i + 1, &mut result),
+            Ok(row) => import_one(db, &row, &custom, i + 1, &mut result),
             Err(e) => result.errors.push(format!("запись {}: не разобрана ({e})", i + 1)),
         }
     }
     Ok(result)
 }
 
-fn import_one(db: &Db, row: &ImportRow, line: usize, result: &mut ImportResult) {
-    match upsert_student(db, row, result) {
+fn import_one(
+    db: &Db,
+    row: &ImportRow,
+    custom: &HashMap<String, String>,
+    line: usize,
+    result: &mut ImportResult,
+) {
+    match upsert_student(db, row, custom, result) {
         Ok(Some(student_id)) => match insert_activity(db, student_id, row) {
-            Ok(()) => result.activities_created += 1,
+            Ok(_) => result.activities_created += 1,
             Err(e) => result.errors.push(format!("строка {line}: {e}")),
         },
         Ok(None) => result.errors.push(format!(
@@ -898,7 +935,17 @@ fn import_one(db: &Db, row: &ImportRow, line: usize, result: &mut ImportResult) 
 
 /// Добавить запись существующему ученику (форма в карточке).
 pub fn add_record(db: &Db, student_id: i64, row: &ImportRow) -> Result<()> {
-    insert_activity(db, student_id, row)
+    insert_activity(db, student_id, row).map(|_| ())
+}
+
+/// Добавить запись с дополнительными JSON-деталями (например, из OCR-скана).
+pub fn add_record_with_details(
+    db: &Db,
+    student_id: i64,
+    row: &ImportRow,
+    details: &Value,
+) -> Result<i64> {
+    insert_activity_with_details(db, student_id, row, details)
 }
 
 /// Поля профиля ученика, которые можно отредактировать в карточке.
@@ -919,13 +966,18 @@ pub struct ProfileUpdate {
     pub address: Option<String>,
     #[serde(default)]
     pub family: Option<String>,
+    #[serde(default)]
+    pub school: Option<String>,
+    #[serde(default)]
+    pub custom: Option<HashMap<String, String>>,
 }
 
 /// Обновить профиль ученика. Возвращает `false`, если ученика нет.
 pub fn update_profile(db: &Db, id: i64, p: &ProfileUpdate) -> Result<bool> {
     let clean = |v: &Option<String>| v.as_ref().map(|s| s.trim().to_string());
     let grade = p.grade.filter(|g| (1..=11).contains(g));
-    let changed = db.conn().execute(
+    let conn = db.conn();
+    let changed = conn.execute(
         "UPDATE students SET
             full_name  = COALESCE(?2, full_name),
             group_name = COALESCE(?3, group_name),
@@ -934,6 +986,7 @@ pub fn update_profile(db: &Db, id: i64, p: &ProfileUpdate) -> Result<bool> {
             birth_date = COALESCE(?6, birth_date),
             address    = COALESCE(?7, address),
             family     = COALESCE(?8, family),
+            school     = COALESCE(?9, school),
             updated_at = datetime('now')
          WHERE id = ?1",
         params![
@@ -945,8 +998,14 @@ pub fn update_profile(db: &Db, id: i64, p: &ProfileUpdate) -> Result<bool> {
             clean(&p.birth_date),
             clean(&p.address),
             clean(&p.family),
+            clean(&p.school),
         ],
     )?;
+    if changed > 0 {
+        if let Some(custom) = &p.custom {
+            columns::set_values_conn(&conn, id, custom)?;
+        }
+    }
     Ok(changed > 0)
 }
 
@@ -958,6 +1017,7 @@ pub fn delete_record(db: &Db, id: i64) -> Result<bool> {
 fn upsert_student(
     db: &Db,
     row: &ImportRow,
+    custom: &HashMap<String, String>,
     result: &mut ImportResult,
 ) -> Result<Option<i64>> {
     let conn = db.conn();
@@ -994,6 +1054,7 @@ fn upsert_student(
     let birth_date = row.birth_date.clone().unwrap_or_default();
     let address = row.address.clone().unwrap_or_default();
     let family = row.family.clone().unwrap_or_default();
+    let school = row.school.clone().unwrap_or_default();
 
     if let Some(id) = existing {
         conn.execute(
@@ -1004,10 +1065,14 @@ fn upsert_student(
                 birth_date = CASE WHEN ?5 <> '' THEN ?5 ELSE birth_date END,
                 address    = CASE WHEN ?6 <> '' THEN ?6 ELSE address END,
                 family     = CASE WHEN ?7 <> '' THEN ?7 ELSE family END,
+                school     = CASE WHEN ?8 <> '' THEN ?8 ELSE school END,
                 updated_at = datetime('now')
              WHERE id = ?1",
-            params![id, full_name.unwrap_or(""), group, email, birth_date, address, family],
+            params![id, full_name.unwrap_or(""), group, email, birth_date, address, family, school],
         )?;
+        if !custom.is_empty() {
+            columns::set_values_conn(&conn, id, custom)?;
+        }
         result.students_updated += 1;
         return Ok(Some(id));
     }
@@ -1020,15 +1085,29 @@ fn upsert_student(
     let name = full_name.unwrap_or(&eid).to_string();
 
     conn.execute(
-        "INSERT INTO students(external_id, full_name, group_name, email, birth_date, address, family)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![eid, name, group, email, birth_date, address, family],
+        "INSERT INTO students(external_id, full_name, group_name, email, birth_date, address, family, school)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![eid, name, group, email, birth_date, address, family, school],
     )?;
+    let id = conn.last_insert_rowid();
+    columns::apply_defaults_conn(&conn, id)?;
+    if !custom.is_empty() {
+        columns::set_values_conn(&conn, id, custom)?;
+    }
     result.students_created += 1;
-    Ok(Some(conn.last_insert_rowid()))
+    Ok(Some(id))
 }
 
-fn insert_activity(db: &Db, student_id: i64, row: &ImportRow) -> Result<()> {
+fn insert_activity(db: &Db, student_id: i64, row: &ImportRow) -> Result<i64> {
+    insert_activity_with_details(db, student_id, row, &Value::Null)
+}
+
+fn insert_activity_with_details(
+    db: &Db,
+    student_id: i64,
+    row: &ImportRow,
+    details: &Value,
+) -> Result<i64> {
     use crate::labels;
     let conn = db.conn();
     let has = |o: &Option<String>| o.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
@@ -1102,11 +1181,16 @@ fn insert_activity(db: &Db, student_id: i64, row: &ImportRow) -> Result<()> {
         )
     };
 
+    let details_json = if details.is_null() {
+        "{}".to_string()
+    } else {
+        serde_json::to_string(details).unwrap_or_else(|_| "{}".into())
+    };
     conn.execute(
         "INSERT INTO activities(student_id, kind, title, subject, score, max_score,
                                 grade, status, duration_min, occurred_at, details,
                                 reason, category, level, comment, amount)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, '{}', ?11, ?12, ?13, ?14, ?15)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         params![
             student_id,
             kind,
@@ -1118,6 +1202,7 @@ fn insert_activity(db: &Db, student_id: i64, row: &ImportRow) -> Result<()> {
             status,
             row.duration_min,
             occurred_at,
+            details_json,
             reason,
             category,
             level,
@@ -1125,7 +1210,7 @@ fn insert_activity(db: &Db, student_id: i64, row: &ImportRow) -> Result<()> {
             amount
         ],
     )?;
-    Ok(())
+    Ok(conn.last_insert_rowid())
 }
 
 fn normalize_date(s: &str) -> String {

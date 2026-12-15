@@ -45,6 +45,7 @@ impl Db {
                 birth_date   TEXT NOT NULL DEFAULT '',
                 address      TEXT NOT NULL DEFAULT '',
                 family       TEXT NOT NULL DEFAULT '',
+                school       TEXT NOT NULL DEFAULT '',
                 created_at   TEXT NOT NULL DEFAULT (datetime('now')),
                 updated_at   TEXT NOT NULL DEFAULT (datetime('now'))
             );
@@ -171,6 +172,71 @@ impl Db {
                 error             TEXT NOT NULL DEFAULT ''
             );
             CREATE INDEX IF NOT EXISTS idx_usage_metrics_model ON usage_metrics(model_id, created_at);
+
+            -- Пользовательские столбцы таблицы учеников.
+            CREATE TABLE IF NOT EXISTS custom_columns (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                key           TEXT NOT NULL UNIQUE,
+                title         TEXT NOT NULL,
+                kind          TEXT NOT NULL DEFAULT 'text', -- text | number | date | select
+                options       TEXT NOT NULL DEFAULT '',     -- варианты для select через запятую
+                default_value TEXT NOT NULL DEFAULT '',
+                position      INTEGER NOT NULL DEFAULT 0,
+                show_in_table INTEGER NOT NULL DEFAULT 1,
+                created_at    TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE TABLE IF NOT EXISTS student_custom_values (
+                student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+                column_id  INTEGER NOT NULL REFERENCES custom_columns(id) ON DELETE CASCADE,
+                value      TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY(student_id, column_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_scv_column ON student_custom_values(column_id);
+
+            -- OCR-сканы документов и сравнение моделей на одном скане.
+            CREATE TABLE IF NOT EXISTS ocr_scans (
+                id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at         TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at         TEXT NOT NULL DEFAULT (datetime('now')),
+                original_filename  TEXT NOT NULL DEFAULT '',
+                image_path         TEXT NOT NULL DEFAULT '',
+                mime               TEXT NOT NULL DEFAULT '',
+                size_bytes         INTEGER NOT NULL DEFAULT 0,
+                ocr_text           TEXT NOT NULL DEFAULT '',
+                fields_json        TEXT NOT NULL DEFAULT '{}',
+                parser_fields_json TEXT NOT NULL DEFAULT '{}',
+                student_id         INTEGER,
+                applied            INTEGER NOT NULL DEFAULT 0,
+                applied_activity_id INTEGER,
+                status             TEXT NOT NULL DEFAULT 'recognized',
+                error              TEXT NOT NULL DEFAULT ''
+            );
+            CREATE INDEX IF NOT EXISTS idx_ocr_scans_created ON ocr_scans(created_at);
+            CREATE INDEX IF NOT EXISTS idx_ocr_scans_student ON ocr_scans(student_id);
+
+            CREATE TABLE IF NOT EXISTS ocr_model_results (
+                id                INTEGER PRIMARY KEY AUTOINCREMENT,
+                scan_id           INTEGER NOT NULL REFERENCES ocr_scans(id) ON DELETE CASCADE,
+                created_at        TEXT NOT NULL DEFAULT (datetime('now')),
+                model_id          TEXT NOT NULL,
+                model_name        TEXT NOT NULL DEFAULT '',
+                status            TEXT NOT NULL DEFAULT 'pending', -- pending | running | ok | error
+                error             TEXT NOT NULL DEFAULT '',
+                raw_answer        TEXT NOT NULL DEFAULT '',
+                fields_json       TEXT NOT NULL DEFAULT '{}',
+                parse_ok          INTEGER NOT NULL DEFAULT 0,
+                agreement         REAL,
+                prompt_tokens     INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                tokens_per_sec    REAL NOT NULL DEFAULT 0,
+                duration_ms       INTEGER NOT NULL DEFAULT 0,
+                loop_detected     INTEGER NOT NULL DEFAULT 0,
+                used              INTEGER NOT NULL DEFAULT 0,
+                rating            INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_ocr_results_scan  ON ocr_model_results(scan_id);
+            CREATE INDEX IF NOT EXISTS idx_ocr_results_model ON ocr_model_results(model_id, created_at);
             "#,
         )?;
         self.add_columns()?;
@@ -183,6 +249,8 @@ impl Db {
             UPDATE benchmark_runs SET status = 'error', error = 'прервано перезапуском сервера',
                                       finished_at = datetime('now')
              WHERE status = 'running';
+            UPDATE ocr_model_results SET status = 'error', error = 'прервано перезапуском сервера'
+             WHERE status IN ('pending', 'running');
             "#,
         )?;
         Ok(())
@@ -217,6 +285,7 @@ impl Db {
             ("birth_date", "TEXT NOT NULL DEFAULT ''"),
             ("address", "TEXT NOT NULL DEFAULT ''"),
             ("family", "TEXT NOT NULL DEFAULT ''"),
+            ("school", "TEXT NOT NULL DEFAULT ''"),
         ] {
             if !have_students.iter().any(|c| c == name) {
                 conn.execute(&format!("ALTER TABLE students ADD COLUMN {name} {ddl}"), [])?;

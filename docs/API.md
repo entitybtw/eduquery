@@ -30,9 +30,9 @@ Authorization: Bearer <token>
 
 | Право | Что разрешает |
 |---|---|
-| `view` | обзор, ученики, статистика, чтение бенчмарков |
-| `analyze` | запросы к ИИ |
-| `import` | импорт, демо-данные, добавление записей, профиль ученика |
+| `view` | обзор, ученики, статистика, чтение столбцов, истории сканов, статистики OCR и бенчмарков |
+| `analyze` | запросы к ИИ, сравнение моделей на скане (`/ocr/compare`) |
+| `import` | импорт, демо-данные, добавление записей, профиль ученика, сканирование/разбор/применение/удаление сканов и оценка результатов OCR, изменение столбцов |
 | `export` | скачивание CSV |
 | `models` | движок, модели, параметры, запуск/оценка/удаление бенчмарков |
 | `users` | пользователи и запись настроек |
@@ -61,17 +61,137 @@ GET    /api/v1/stats?group=
 {
   "full_name": "Иван Петров",
   "group_name": "7А",
+  "school": "МБОУ «Школа № 12 г. Примерска»",
   "email": "student@example.invalid",
   "grade": 7,
   "birth_date": "2012-05-01",
   "address": "г. Примерск, ул. Школьная, д. 1",
-  "family": "Полная семья. Мать, отец, младшая сестра."
+  "family": "Полная семья. Мать, отец, младшая сестра.",
+  "custom": {"klassnyy_rukovoditel": "Петрова М. И."}
 }
 ```
+
+В списке и карточке ученик содержит `school`, `custom` (объект «ключ столбца → значение») и
+`custom_titles` (объект «ключ → название столбца»). Ключи столбцов передаются в `custom` при
+сохранении профиля и импорте.
 
 Запись журнала (`ImportRow`): `kind`, `occurred_at`, `subject`, `title`, `score`, `max_score`,
 `grade`, `status`, `duration_min`, `amount`, `reason`, `excused`, `category`, `level`,
 `comment`. Обязательные поля зависят от `kind`; подробнее — [`DATA.md`](DATA.md).
+
+## Пользовательские столбцы
+
+```
+GET    /api/v1/columns               # список столбцов и шаблонов
+POST   /api/v1/columns               # создать столбец (право import)
+POST   /api/v1/columns/templates     # применить шаблон (право import)
+PUT    /api/v1/columns/{id}          # изменить столбец (право import)
+DELETE /api/v1/columns/{id}          # удалить столбец и его значения (право import)
+```
+
+Столбец:
+
+```json
+{
+  "title": "Наставник",
+  "kind": "select",
+  "options": ["Петрова М. И.", "Сидоров А. А."],
+  "default_value": "",
+  "position": 4,
+  "show_in_table": true
+}
+```
+
+`kind`: `text`, `number`, `date`, `select`. `GET /api/v1/columns` возвращает
+`{"columns":[…],"templates":[…]}`; шаблоны: `default` (применяется при первом запуске),
+`portfolio`, `contacts`. `POST /api/v1/columns/templates` принимает `{"template":"portfolio"}` и
+возвращает `added` и обновлённый список `columns`.
+
+## OCR и сканы
+
+```
+GET    /api/v1/ocr/status                 # доступность tesseract
+POST   /api/v1/ocr/recognize              # multipart, поле file (право import)
+POST   /api/v1/ocr/parse                  # {"text":"…","scan_id":1} (право import)
+POST   /api/v1/ocr/apply                  # добавить в портфолио (право import)
+POST   /api/v1/ocr/compare                # сравнение моделей (право analyze)
+GET    /api/v1/ocr/history                # история сканов
+GET    /api/v1/ocr/model-stats            # статистика по моделям
+GET    /api/v1/ocr/scans/{id}             # скан и результаты моделей
+DELETE /api/v1/ocr/scans/{id}             # удалить скан и результаты (право import)
+GET    /api/v1/ocr/scans/{id}/image       # изображение скана
+POST   /api/v1/ocr/results/{id}/rating    # {"rating":1..5}, 0 — сброс (право import)
+```
+
+`/ocr/status` → `{"available":true,"version":"tesseract 5…","lang":"rus+eng"}` или
+`{"available":false,"message":"…"}`.
+
+`/ocr/recognize` принимает JPG, PNG, WEBP, BMP, TIFF или GIF до 25 МБ, сохраняет изображение в
+`uploads/ocr/`, создаёт скан и возвращает:
+
+```json
+{
+  "status": "ok",
+  "scan_id": 1,
+  "text": "…",
+  "fields": {"doc_type":"Грамота","title":"…","student_name":"Иван Петров","school":"…",
+             "group_name":"ИП-22","level":"Школьный","result":"1 место",
+             "subject":"Математика","date":"2025-05-12","comment":"","category":"Грамота"},
+  "parser_fields": {…},
+  "match": {"student_id":25,"full_name":"Иван Петров","group_name":"ИП-22",
+            "school":"","confidence":1.0},
+  "image_url": "/api/v1/ocr/scans/1/image"
+}
+```
+
+Если `tesseract` недоступен, ответ — `503` с понятным `error`. `/ocr/parse` разбирает
+исправленный текст и при наличии `scan_id` обновляет текст и `parser_fields` в том же скане.
+
+`/ocr/apply`:
+
+```json
+{
+  "scan_id": 1,
+  "student_id": 25,
+  "fields": {"doc_type":"Грамота","title":"Олимпиада по математике","school":"…",
+             "level":"Школьный","result":"1 место","subject":"Математика",
+             "date":"2025-05-12","comment":"…","category":"Грамота"},
+  "update_school": true,
+  "custom": {"nastavnik": "Петрова М. И."},
+  "used_result_id": 3
+}
+```
+
+Создаёт запись портфолио (`details.source="ocr"`), при `update_school` обновляет школу ученика,
+записывает `custom` в пользовательские столбцы, помечает скан применённым и выбранный результат
+модели `used=1`. Ответ: `{"status":"ok","activity_id":…,"student_id":…,"student_name":"…"}`.
+
+`/ocr/compare`:
+
+```json
+{
+  "scan_id": 1,
+  "text": "необязательный исправленный текст",
+  "model_ids": ["gemma3-270m", "qwen2.5-1.5b"],
+  "params": {}
+}
+```
+
+Можно передать `text` без `scan_id` — тогда скан создаётся автоматически. Модели запускаются
+последовательно (до 12), с фиксированным промптом извлечения JSON-полей. Ответ — `{"scan":{…},
+"results":[…]}`; каждая модель содержит `id`, `model_id`, `model_name`, `status`
+(`pending`/`running`/`ok`/`error`), `error`, `raw_answer`, `fields`, `parse_ok`, `agreement`,
+`prompt_tokens`, `completion_tokens`, `tokens_per_sec`, `duration_ms`, `loop_detected`, `used`,
+`rating`, `created_at`. Успешные и ошибочные вызовы пишутся в `usage_metrics` с
+`source="ocr_compare"`.
+
+`/ocr/history` → `{"scans":[…]}` (последние 100): `id`, `created_at`, `original_filename`,
+`ocr_text_preview`, `fields`, `student_id`, `student_name`, `applied`, `status`,
+`results_total`, `results_ok`, `avg_agreement`, `has_image`.
+
+`/ocr/model-stats` → `{"models":[…]}`: `model_id`, `model_name`, `calls`, `ok`, `errors`,
+`parse_rate`, `avg_duration_ms`, `avg_tps`, `avg_agreement`, `avg_rating`, `used_count`,
+`completion_tokens`, `loops`, `last_used`.
 
 ## Импорт и экспорт
 
@@ -85,7 +205,9 @@ GET  /api/v1/benchmarks/export.csv
 ```
 
 Экспорт требует `export`. CSV — UTF-8 с BOM, разделитель `;`, десятичная запятая.
-Шаблон импорта доступен с правом `import`.
+Шаблон импорта доступен с правом `import`. В экспорт учеников и шаблон импорта входят колонка
+`Школа` и все пользовательские столбцы; при импорте заголовки пользовательских столбцов
+сопоставляются по названию или ключу.
 
 ## Модели и движок
 
@@ -119,6 +241,10 @@ POST /api/v1/engine/install
 `download_name:<id>`, поэтому после перезапуска такую загрузку тоже можно продолжить.
 
 ## Генерация и анализ
+
+Сравнение моделей на OCR-скане описано выше в разделе «OCR и сканы»: оно требует `analyze`,
+использует отдельный системный промпт извлечения JSON-полей и сохраняет результаты в
+`ocr_model_results`.
 
 ```
 POST /api/v1/generate

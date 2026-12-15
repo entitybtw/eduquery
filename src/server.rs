@@ -20,9 +20,11 @@ use crate::analysis;
 use crate::admin_api;
 use crate::auth::{self, Auth};
 use crate::bench::{self, BenchState};
+use crate::columns;
 use crate::db::Db;
 use crate::llm::{ChatMessage, Engine, GenOutput, GenParams};
 use crate::models::{self, ModelRecord, ModelStore};
+use crate::ocr;
 use crate::students;
 use crate::users::{self, User};
 
@@ -33,6 +35,9 @@ pub struct AppState {
     pub store: Arc<ModelStore>,
     pub auth: Arc<Auth>,
     pub web_dir: PathBuf,
+    pub data_dir: PathBuf,
+    pub tesseract_bin: String,
+    pub tesseract_lang: String,
     pub allow_remote_download: bool,
     pub bench: Arc<BenchState>,
 }
@@ -111,6 +116,27 @@ fn build_router(state: Arc<AppState>) -> Router {
             "/api/v1/benchmarks/{id}",
             get(bench::get_benchmark).delete(bench::delete_benchmark),
         )
+        // ── пользовательские столбцы ──
+        .route("/api/v1/columns", get(columns::list_handler).post(columns::create_handler))
+        .route("/api/v1/columns/templates", post(columns::apply_template_handler))
+        .route(
+            "/api/v1/columns/{id}",
+            put(columns::update_handler).delete(columns::delete_handler),
+        )
+        // ── OCR-сканирование и сравнение моделей ──
+        .route("/api/v1/ocr/status", get(ocr::status_handler))
+        .route("/api/v1/ocr/recognize", post(ocr::recognize_handler))
+        .route("/api/v1/ocr/parse", post(ocr::parse_handler))
+        .route("/api/v1/ocr/apply", post(ocr::apply_handler))
+        .route("/api/v1/ocr/compare", post(ocr::compare_handler))
+        .route("/api/v1/ocr/history", get(ocr::history_handler))
+        .route("/api/v1/ocr/model-stats", get(ocr::model_stats_handler))
+        .route(
+            "/api/v1/ocr/scans/{id}",
+            get(ocr::scan_detail_handler).delete(ocr::delete_scan_handler),
+        )
+        .route("/api/v1/ocr/scans/{id}/image", get(ocr::image_handler))
+        .route("/api/v1/ocr/results/{id}/rating", post(ocr::rate_result_handler))
         .route("/api/v1/params", get(get_params).post(save_params))
         .route("/api/v1/settings/{key}", get(get_setting).post(set_setting))
         .route("/health", get(health));
@@ -122,6 +148,8 @@ fn build_router(state: Arc<AppState>) -> Router {
             state.clone(),
             auth_middleware,
         ))
+        // Фотографии документов могут быть крупными.
+        .layer(axum::extract::DefaultBodyLimit::max(32 * 1024 * 1024))
         // Статика отдаётся без авторизации.
         .fallback_service(ServeDir::new(web).append_index_html_on_directories(true))
         .fallback_service(ServeDir::new("web"))
@@ -182,6 +210,13 @@ fn required_perm(method: &axum::http::Method, path: &str) -> Need {
         "/api/v1/import" | "/api/v1/seed" | "/api/v1/import/template.csv" => Need::Perm("import"),
         p if p.starts_with("/api/v1/records/") => Need::Perm("import"),
         p if p.starts_with("/api/v1/students/") && method == Method::POST => Need::Perm("import"),
+        p if p.starts_with("/api/v1/columns") => {
+            if read { Need::Any } else { Need::Perm("import") }
+        }
+        "/api/v1/ocr/status" | "/api/v1/ocr/history" | "/api/v1/ocr/model-stats" => Need::Any,
+        p if p.starts_with("/api/v1/ocr/scans/") && (read || p.ends_with("/image")) => Need::Any,
+        "/api/v1/ocr/compare" => Need::Perm("analyze"),
+        p if p.starts_with("/api/v1/ocr/") => Need::Perm("import"),
         "/api/v1/generate" => Need::Perm("analyze"),
         "/api/v1/models/catalog" | "/api/v1/models/status" | "/api/v1/models" if read => Need::Any,
         "/api/v1/params" if read => Need::Any,
@@ -255,7 +290,7 @@ async fn auth_middleware(
 /// чтобы обратный прокси (nginx и др.) не обрывал соединение по таймауту (504).
 /// JSON допускает ведущие пробелы, поэтому клиент получает обычный ответ.
 /// Статус при этом всегда 200 — ошибка генерации приходит как `{"error": ...}`.
-fn keepalive<F>(fut: F) -> Response
+pub(crate) fn keepalive<F>(fut: F) -> Response
 where
     F: std::future::Future<Output = Response> + Send + 'static,
 {

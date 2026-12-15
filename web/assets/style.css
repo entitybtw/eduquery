@@ -243,3 +243,66 @@ body.has-topbar nav{top:25px}
 .bm-prompt summary{cursor:pointer;color:var(--t2)}
 .bm-prompt summary:hover{color:var(--accent)}
 @media(max-width:700px){.bm-grid{grid-template-columns:1fr}}
+
+/* ── пользовательские столбцы и школа ── */
+.table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch;width:100%}
+.table-wrap table{min-width:680px}
+.custom-cell{max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--t1)}
+
+/* ── OCR: сканирование и сравнение моделей ── */
+.ocr-camera-btns{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+.ocr-camera-btns .b{flex:1 1 150px;justify-content:center}
+.ocr-preview{margin-top:10px;border:1px solid var(--br1);background:var(--b2);padding:4px;display:flex;justify-content:center;max-height:360px;overflow:hidden}
+.ocr-preview img{max-width:100%;max-height:350px;object-fit:contain}
+.ocr-results{display:grid;grid-template-columns:repeat(auto-fit,minmax(330px,1fr));gap:12px;margin-top:12px}
+.ocr-result{border:1px solid var(--br1);background:var(--b2);padding:12px;min-width:0;border-radius:3px;display:flex;flex-direction:column}
+.ocr-result.selected{border-color:var(--accent);box-shadow:0 0 0 1px var(--accent)}
+.ocr-result-h{display:flex;justify-content:space-between;gap:10px;align-items:flex-start;margin-bottom:8px}
+.ocr-tags{display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end}
+.ocr-fields{margin:8px 0}
+.ocr-fields dd{white-space:pre-wrap;word-break:break-word}
+.ocr-result-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-top:10px;padding-top:8px;border-top:1px solid var(--br1)}
+.ocr-rating{display:flex;align-items:center;gap:2px;flex-wrap:wrap}
+@media(max-width:700px){.ocr-results{grid-template-columns:1fr}}
+
+/* ── простой режим ── */
+body.simple .adv-only{display:none!important}
+body.simple .model-info{display:none!important}
+body.simple .panel{box-shadow:none}
+
+/* ── мобильная адаптация для завучей ── */
+@media(max-width:760px){
+  body{font-size:14px}
+  .w{padding:0 10px 44px}
+  nav .ni{flex-wrap:wrap;height:auto;min-height:46px;padding:6px 10px;gap:6px}
+  nav .logo{font-size:.92rem}
+  .nt{order:3;width:100%;height:auto;margin:0 -10px;padding:0 6px;border-top:1px solid var(--br1);overflow-x:auto;-webkit-overflow-scrolling:touch}
+  .ntb{height:40px;padding:0 11px;font-size:12px;flex-shrink:0}
+  .st{gap:5px;margin-left:auto}
+  .st .model-info{display:none}
+  .st .b{padding:5px 8px;font-size:11px}
+  .sh{gap:6px;margin:14px 0 10px}
+  .sh .search{flex:1 1 150px;min-width:0;min-height:40px;font-size:15px}
+  .sh .b{min-height:36px}
+  .panel{padding:12px;overflow-x:auto}
+  .form-grid,.row3{grid-template-columns:1fr}
+  .fg input,.fg select,.fg textarea{min-height:42px;font-size:15px;padding:8px 10px}
+  .search{min-height:38px;font-size:15px}
+  .fg label{font-size:12px}
+  .b{min-height:36px;padding:7px 12px;font-size:12px}
+  .b-sm{min-height:30px;padding:5px 9px;font-size:11px}
+  .cards{grid-template-columns:1fr 1fr;gap:8px}
+  .card{padding:10px}
+  .card .v{font-size:18px}
+  .mbg{padding:0}
+  .md,.md-wide{width:100%;max-width:100%;min-height:100%;max-height:none;height:100%;border-radius:0;border:none;padding:14px}
+  .md-h{position:sticky;top:0;background:var(--b1);z-index:2;padding:4px 0 10px;margin-top:-4px}
+  .ocr-camera-btns .b{flex:1 1 100%;min-height:46px;font-size:13px}
+  .ocr-preview{max-height:300px}
+  .ocr-preview img{max-height:290px}
+  .ocr-result-h{flex-direction:column}
+  .ocr-tags{justify-content:flex-start}
+  #toasts{left:10px;right:10px;top:52px;max-width:none}
+  .bm-grid{grid-template-columns:1fr}
+  .table-wrap table{min-width:720px}
+}

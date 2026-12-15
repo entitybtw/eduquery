@@ -1,4 +1,4 @@
-# eduquery — локальная LLM-платформа для анализа учебной деятельности учеников.
+# Электронный Завуч (eduquery) — локальная LLM-платформа для анализа учебной деятельности учеников.
 #
 #   cd <каталог проекта>
 #   cp .env.example .env      # или сгенерируй install.sh (рандомный пароль)
@@ -40,6 +40,9 @@ services:
       EDUQUERY_ALLOW_ANONYMOUS: ${EDUQUERY_ALLOW_ANONYMOUS:-false}
       # Вариант движка llama.cpp: пусто = CPU, vulkan = GPU через Vulkan.
       EDUQUERY_ENGINE_VARIANT: ${EDUQUERY_ENGINE_VARIANT:-}
+      # OCR: путь к tesseract и языки распознавания (в образе установлены rus и eng).
+      EDUQUERY_TESSERACT: ${EDUQUERY_TESSERACT:-tesseract}
+      EDUQUERY_TESSERACT_LANG: ${EDUQUERY_TESSERACT_LANG:-rus+eng}
       RUST_LOG: ${RUST_LOG:-eduquery=info,warn}
     volumes:
       - ./data:/data

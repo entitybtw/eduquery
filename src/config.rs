@@ -20,6 +20,10 @@ pub struct Config {
     pub n_ctx: u32,
     /// Разрешить загрузку моделей из внешней сети.
     pub allow_remote_download: bool,
+    /// Бинарник tesseract (имя в PATH или полный путь).
+    pub tesseract_bin: String,
+    /// Языки OCR для tesseract.
+    pub tesseract_lang: String,
 }
 
 impl Config {
@@ -45,6 +49,8 @@ impl Config {
                 .max(0),
             n_ctx: env_or("EDUQUERY_N_CTX", "8192").parse().unwrap_or(8192),
             allow_remote_download: env_bool("EDUQUERY_ALLOW_REMOTE_DOWNLOAD", true),
+            tesseract_bin: env_or("EDUQUERY_TESSERACT", "tesseract"),
+            tesseract_lang: env_or("EDUQUERY_TESSERACT_LANG", "rus+eng"),
         })
     }
 

@@ -6,10 +6,12 @@
 mod analysis;
 mod auth;
 mod bench;
+mod columns;
 mod config;
 mod db;
 mod llm;
 mod models;
+mod ocr;
 mod seed;
 mod server;
 mod students;
@@ -41,6 +43,9 @@ async fn main() -> Result<()> {
 
     // ── БД ──
     let db = Db::open(&cfg.db_path())?;
+    if let Err(e) = columns::ensure_default(&db) {
+        tracing::warn!("не удалось создать базовые столбцы: {e:#}");
+    }
     let student_count: i64 = db.conn().query_row("SELECT COUNT(*) FROM students", [], |r| r.get(0))?;
     if student_count == 0 {
         let n = seed::seed(&db)?;
@@ -82,6 +87,9 @@ async fn main() -> Result<()> {
         store,
         auth,
         web_dir,
+        data_dir: cfg.data_dir.clone(),
+        tesseract_bin: cfg.tesseract_bin.clone(),
+        tesseract_lang: cfg.tesseract_lang.clone(),
         allow_remote_download: cfg.allow_remote_download,
         bench: bench::BenchState::new(),
     });
