@@ -30,7 +30,7 @@ EDUQUERY_DATA_DIR/
 | `usage_log` | запросы к ИИ для лимитов |
 | `sessions` | активные сессии |
 | `benchmark_runs` | запуски сравнений: режим, промпт, системная инструкция, примеры, параметры |
-| `benchmark_results` | ответы и метрики по каждой модели, ручная оценка |
+| `benchmark_results` | ответы и метрики по каждой модели, ручная оценка, `regenerations`, `updated_at` |
 | `usage_metrics` | журнал всех обращений к ИИ: модель, источник (`generate`, `student`, `compare`, `overview`, `ask`, `characteristic`, `benchmark`, `ocr_scan`; старые записи `ocr_compare` остаются в истории), токены, скорость, время, зацикливание, ошибки |
 
 ### Миграции
@@ -38,8 +38,9 @@ EDUQUERY_DATA_DIR/
 Схема создаётся при старте через `CREATE TABLE IF NOT EXISTS`. Новые колонки добавляются в
 `Db::add_columns` (проверка `PRAGMA table_info` + `ALTER TABLE`). Так обновление образа не требует
 ручного вмешательства. Если колонка уже есть, миграция ничего не делает. Например,
-`students.school`, `ocr_scans.auto_applied`, `ocr_scans.last_model_id` и
-`ocr_model_results.used_vision` добавляются к существующим БД автоматически.
+`students.school`, `ocr_scans.auto_applied`, `ocr_scans.last_model_id`,
+`ocr_model_results.used_vision`, `benchmark_results.regenerations` и
+`benchmark_results.updated_at` добавляются к существующим БД автоматически.
 
 При старте `columns::ensure_default` проверяет настройку `custom_columns_seeded`. Если её нет,
 создаются базовые столбцы (`Классный руководитель`, `Кружки и секции`, `Примечание`) и ставится

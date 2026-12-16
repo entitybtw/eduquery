@@ -223,34 +223,52 @@ const delBtn = (id) => (canImport() ? `<button class="rec-del" title="Удали
 const day10 = (s) => String(s || '').slice(0, 10);
 
 function studentExtras(d) {
+  const simple = document.body.classList.contains('simple');
   let html = '';
   const add = canImport()
     ? `<button class="b b-sm b-p" onclick="openRecord(${d.summary.id})">+ Добавить запись</button>` : '';
   html += `<div class="sec" style="display:flex;gap:8px;align-items:center;justify-content:space-between">
-    <div class="sec-t" style="margin:0;border:none;padding:0">Оценки, пропуски, портфолио, поведение, питание</div>${add}</div>`;
+    <div class="sec-t" style="margin:0;border:none;padding:0">${simple ? 'Оценки и портфолио' : 'Оценки, пропуски, портфолио, поведение, питание'}</div>${add}</div>`;
 
   // Оценки
-  html += `<div class="sec"><div class="sec-t">Оценки${d.summary.avg_grade != null ? ` — средняя ${fmt1(d.summary.avg_grade)}` : ''}</div>`;
+  html += `<div class="sec"><div class="sec-t" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+    <span>Оценки${d.summary.avg_grade != null ? ` — средняя ${fmt1(d.summary.avg_grade)}` : ''}</span>
+    ${canImport() ? `<button class="b b-sm b-p" onclick="openRecord(${d.summary.id}, 'grade')">+ Поставить оценку</button>` : ''}
+  </div>`;
   if (d.grades.length) {
     html += `<table><thead><tr><th>Предмет</th><th class="num">Средняя</th><th class="num">Оценок</th><th>Последние</th></tr></thead><tbody>` +
       d.grades.map((g) => `<tr><td>${esc(g.subject)}</td><td class="num">${fmt1(g.avg_grade)}</td><td class="num">${g.count}</td>
         <td><div class="chips">${g.last.map((x) => `<span class="chip g${x}">${x}</span>`).join('')}</div></td></tr>`).join('') +
       '</tbody></table>';
-  } else html += '<div class="muted">Оценок нет.</div>';
+  } else html += '<div class="muted">Оценок нет. Нажмите «Поставить оценку», чтобы добавить первую.</div>';
+  if (d.grade_items && d.grade_items.length) {
+    html += `<details class="rec-details" style="margin-top:8px"><summary>Журнал оценок — ${d.grade_items.length}</summary>
+      <div class="table-wrap" style="margin-top:6px"><table><thead><tr>
+        <th>Дата</th><th>Предмет</th><th class="num">Оценка</th><th>Комментарий</th><th></th>
+      </tr></thead><tbody>` + d.grade_items.slice(0, 60).map((it) => `<tr>
+        <td class="muted" style="white-space:nowrap">${esc(day10(it.occurred_at))}</td>
+        <td>${esc(it.subject || '—')}</td>
+        <td class="num"><span class="chip g${it.grade}">${it.grade}</span></td>
+        <td class="muted">${esc(it.comment || it.title || '')}</td>
+        <td style="text-align:right">${delBtn(it.id)}</td>
+      </tr>`).join('') + '</tbody></table></div></details>';
+  }
   html += '</div>';
 
   // Пропуски
-  const a = d.absence;
-  html += `<div class="sec"><div class="sec-t">Пропуски — ${a.total} ур. (без уважительной причины: ${a.unexcused})</div>`;
-  if (a.items.length) {
-    html += hbars(a.by_reason.map((r) => ({ label: r.reason, value: r.lessons })), { color: 'var(--seq)' });
-    html += `<div class="rec-list list" style="margin-top:8px">` + a.items.slice(0, 12).map((it) => `<div class="list-row">
-      <span class="muted">${esc(day10(it.occurred_at))}</span>
-      <span class="grow">${it.amount} ур.${it.subject ? ' · ' + esc(it.subject) : ''} · ${esc(it.reason || 'причина не указана')}
-        ${it.comment ? `<span class="muted"> (${esc(it.comment)})</span>` : ''}</span>
-      <span class="tag ${it.status === 'excused' ? 'tag-ok' : 'tag-r'}">${it.status === 'excused' ? 'уважительная' : 'без уваж. причины'}</span>${delBtn(it.id)}</div>`).join('') + '</div>';
-  } else html += '<div class="muted">Пропусков нет.</div>';
-  html += '</div>';
+  if (!simple) {
+    const a = d.absence;
+    html += `<div class="sec"><div class="sec-t">Пропуски — ${a.total} ур. (без уважительной причины: ${a.unexcused})</div>`;
+    if (a.items.length) {
+      html += hbars(a.by_reason.map((r) => ({ label: r.reason, value: r.lessons })), { color: 'var(--seq)' });
+      html += `<div class="rec-list list" style="margin-top:8px">` + a.items.slice(0, 12).map((it) => `<div class="list-row">
+        <span class="muted">${esc(day10(it.occurred_at))}</span>
+        <span class="grow">${it.amount} ур.${it.subject ? ' · ' + esc(it.subject) : ''} · ${esc(it.reason || 'причина не указана')}
+          ${it.comment ? `<span class="muted"> (${esc(it.comment)})</span>` : ''}</span>
+        <span class="tag ${it.status === 'excused' ? 'tag-ok' : 'tag-r'}">${it.status === 'excused' ? 'уважительная' : 'без уваж. причины'}</span>${delBtn(it.id)}</div>`).join('') + '</div>';
+    } else html += '<div class="muted">Пропусков нет.</div>';
+    html += '</div>';
+  }
 
   // Портфолио
   html += `<div class="sec"><div class="sec-t">Портфолио — ${d.portfolio_items.length}</div>`;
@@ -318,28 +336,32 @@ function studentExtras(d) {
   html += '</div>';
 
   // Поведение
-  const b = d.behavior;
-  html += `<div class="sec"><div class="sec-t">Поведение — поощрений ${b.praises}, замечаний и нарушений ${b.remarks}</div>`;
-  if (b.items.length) {
-    html += `<div class="rec-list list">` + b.items.slice(0, 15).map((it) => {
-      const cls = it.category === 'Поощрение' ? 'tag-ok' : (it.category === 'Нейтрально' ? '' : 'tag-r');
-      return `<div class="list-row"><span class="muted">${esc(day10(it.occurred_at))}</span>
-        <span class="grow">${esc(it.comment || it.title)}</span><span class="tag ${cls}">${esc(it.category || 'запись')}</span>${delBtn(it.id)}</div>`;
-    }).join('') + '</div>';
-  } else html += '<div class="muted">Записей нет.</div>';
-  html += '</div>';
+  if (!simple) {
+    const b = d.behavior;
+    html += `<div class="sec"><div class="sec-t">Поведение — поощрений ${b.praises}, замечаний и нарушений ${b.remarks}</div>`;
+    if (b.items.length) {
+      html += `<div class="rec-list list">` + b.items.slice(0, 15).map((it) => {
+        const cls = it.category === 'Поощрение' ? 'tag-ok' : (it.category === 'Нейтрально' ? '' : 'tag-r');
+        return `<div class="list-row"><span class="muted">${esc(day10(it.occurred_at))}</span>
+          <span class="grow">${esc(it.comment || it.title)}</span><span class="tag ${cls}">${esc(it.category || 'запись')}</span>${delBtn(it.id)}</div>`;
+      }).join('') + '</div>';
+    } else html += '<div class="muted">Записей нет.</div>';
+    html += '</div>';
+  }
 
-  // Питание
-  const m = d.meals;
-  html += `<div class="sec"><div class="sec-t">Питание${m.payment ? ' — ' + esc(m.payment.toLowerCase()) : ''}</div>`;
-  if (m.total) {
-    html += `<div class="muted" style="margin-bottom:6px">Питался ${m.eaten} из ${m.total} (${fmt1((m.eaten / m.total) * 100)}%)</div>` +
-      hbars(m.by_type.map((t) => ({
-        label: t.meal, value: (t.eaten / Math.max(1, t.eaten + t.skipped)) * 100,
-        tip: `${t.meal}: питался ${t.eaten}, не питался ${t.skipped}`,
-      })), { fmt: (v) => fmt1(v) + '%', max: 100 });
-  } else html += '<div class="muted">Данных о питании нет.</div>';
-  html += '</div>';
+  // Питание — в простом режиме скрыто по умолчанию.
+  if (!simple) {
+    const m = d.meals;
+    html += `<div class="sec"><div class="sec-t">Питание${m.payment ? ' — ' + esc(m.payment.toLowerCase()) : ''}</div>`;
+    if (m.total) {
+      html += `<div class="muted" style="margin-bottom:6px">Питался ${m.eaten} из ${m.total} (${fmt1((m.eaten / m.total) * 100)}%)</div>` +
+        hbars(m.by_type.map((t) => ({
+          label: t.meal, value: (t.eaten / Math.max(1, t.eaten + t.skipped)) * 100,
+          tip: `${t.meal}: питался ${t.eaten}, не питался ${t.skipped}`,
+        })), { fmt: (v) => fmt1(v) + '%', max: 100 });
+    } else html += '<div class="muted">Данных о питании нет.</div>';
+    html += '</div>';
+  }
   return html;
 }
 
@@ -354,8 +376,11 @@ function rcKindChanged() {
   });
 }
 
-function openRecord(studentId) {
+function openRecord(studentId, kind) {
   recordStudentId = studentId;
+  if (kind && Array.from($('rcKind').options).some((o) => o.value === kind)) {
+    $('rcKind').value = kind;
+  }
   $('rcDate').value = new Date().toISOString().slice(0, 10);
   $('rcMsg').textContent = '';
   rcKindChanged();

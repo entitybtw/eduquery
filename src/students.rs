@@ -1,6 +1,6 @@
 //! Работа с учениками: список, карточка, агрегаты, импорт данных.
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use rusqlite::{params, params_from_iter, OptionalExtension, Row};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -1006,6 +1006,108 @@ pub fn update_profile(db: &Db, id: i64, p: &ProfileUpdate) -> Result<bool> {
             columns::set_values_conn(&conn, id, custom)?;
         }
     }
+    Ok(changed > 0)
+}
+
+/// Данные для создания ученика вручную или из скана документа.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct NewStudent {
+    #[serde(default, alias = "id", alias = "student_id")]
+    pub external_id: Option<String>,
+    #[serde(default, alias = "name", alias = "фио", alias = "ученик", alias = "имя")]
+    pub full_name: String,
+    #[serde(default, alias = "group", alias = "класс", alias = "группа")]
+    pub group_name: String,
+    #[serde(default, alias = "email", alias = "почта")]
+    pub email: String,
+    #[serde(default, alias = "grade", alias = "класс_обучения")]
+    pub grade: Option<i64>,
+    #[serde(default, alias = "birth_date", alias = "дата_рождения")]
+    pub birth_date: String,
+    #[serde(default, alias = "address", alias = "адрес")]
+    pub address: String,
+    #[serde(default, alias = "family", alias = "семья")]
+    pub family: String,
+    #[serde(default, alias = "school", alias = "школа")]
+    pub school: String,
+}
+
+/// Создать ученика. Если внешний ID не указан, генерируется свободный `AUTO-…`.
+pub fn create_student(db: &Db, req: &NewStudent) -> Result<i64> {
+    let conn = db.conn();
+    let full_name = req.full_name.trim();
+    if full_name.is_empty() {
+        bail!("укажите ФИО ученика");
+    }
+    let external_id = req.external_id.as_deref().map(str::trim).unwrap_or("");
+    let eid = if !external_id.is_empty() {
+        let exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM students WHERE external_id = ?1",
+                params![external_id],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if exists {
+            bail!("ученик с таким ID уже существует: {external_id}");
+        }
+        external_id.to_string()
+    } else {
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM students", [], |r| r.get(0))?;
+        let mut n = count + 1;
+        loop {
+            let candidate = format!("AUTO-{n:04}");
+            let exists: bool = conn
+                .query_row(
+                    "SELECT 1 FROM students WHERE external_id = ?1",
+                    params![candidate],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !exists {
+                break candidate;
+            }
+            n += 1;
+        }
+    };
+    let grade = req.grade.filter(|g| (1..=11).contains(g));
+    conn.execute(
+        "INSERT INTO students(external_id, full_name, group_name, email, grade,
+                              birth_date, address, family, school)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            eid,
+            full_name,
+            req.group_name.trim(),
+            req.email.trim(),
+            grade,
+            req.birth_date.trim(),
+            req.address.trim(),
+            req.family.trim(),
+            req.school.trim(),
+        ],
+    )
+    .with_context(|| format!("не удалось создать ученика «{full_name}»"))?;
+    let id = conn.last_insert_rowid();
+    columns::apply_defaults_conn(&conn, id)?;
+    Ok(id)
+}
+
+/// Удалить ученика вместе с его записями и анализами; сканы остаются в истории.
+pub fn delete_student(db: &Db, id: i64) -> Result<bool> {
+    let conn = db.conn();
+    let tx = conn.unchecked_transaction()?;
+    tx.execute(
+        "UPDATE ocr_scans SET student_id = NULL, applied = 0, applied_activity_id = NULL,
+                auto_applied = 0,
+                status = CASE WHEN status = 'applied' THEN 'recognized' ELSE status END
+         WHERE student_id = ?1",
+        params![id],
+    )?;
+    let changed = tx.execute("DELETE FROM students WHERE id = ?1", params![id])?;
+    tx.commit()?;
     Ok(changed > 0)
 }
 

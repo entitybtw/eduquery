@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Электронный Завуч</title>
-<meta name="app-version" content="0.3.0">
+<meta name="app-version" content="0.5.0">
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/assets/style.css">
 </head>
@@ -90,7 +90,7 @@
         <span class="sh-t">Ученики</span>
         <input class="search" id="qStudents" placeholder="Поиск по имени, ID, группе, школе, семье…" oninput="loadStudents()">
         <select class="search" id="fGroup" onchange="loadStudents()"><option value="">Все группы</option></select>
-        <select class="search" id="fSort" onchange="loadStudents()">
+        <select class="search adv-only" id="fSort" onchange="loadStudents()">
           <option value="">Сортировка: по id</option>
           <option value="name">По имени</option>
           <option value="ratio">По результату (↓)</option>
@@ -99,14 +99,16 @@
           <option value="recent">По последней активности</option>
         </select>
         <button class="b" onclick="loadStudents()">Обновить</button>
-        <button class="b" data-perm="import" onclick="openColumns()">Столбцы</button>
-        <button class="b" data-perm="export" onclick="exportStudents()" title="Скачать таблицу ровно с текущим поиском, фильтром и сортировкой">Скачать таблицу (CSV)</button>
-        <button class="b" data-perm="export" onclick="exportUrl('activities.csv')" title="Все записи активностей. Файл можно загрузить обратно через импорт">Скачать все записи (CSV)</button>
-        <button class="b" data-perm="export" onclick="exportDocuments(true)" title="Таблица распознанных документов с учётом текущего поиска и группы">Скачать документы (CSV)</button>
-        <button class="b" data-perm="export" onclick="exportOcrImages(true)" title="Фотографии документов одним архивом с учётом текущего поиска и группы">Скачать фото документов (ZIP)</button>
+        <button class="b b-p" data-perm="import" onclick="openNewStudent()">Добавить ученика</button>
+        <button class="b adv-only" data-perm="import" onclick="openColumns()">Столбцы</button>
+        <button class="b adv-only" data-perm="export" onclick="exportStudents()" title="Скачать таблицу ровно с текущим поиском, фильтром и сортировкой">Скачать таблицу (CSV)</button>
+        <button class="b adv-only" data-perm="export" onclick="exportUrl('activities.csv')" title="Все записи активностей. Файл можно загрузить обратно через импорт">Скачать все записи (CSV)</button>
+        <button class="b adv-only" data-perm="export" onclick="exportDocuments(true)" title="Таблица распознанных документов с учётом текущего поиска и группы">Скачать документы (CSV)</button>
+        <button class="b adv-only" data-perm="export" onclick="exportOcrImages(true)" title="Фотографии документов одним архивом с учётом текущего поиска и группы">Скачать фото документов (ZIP)</button>
       </div>
+      <div id="studentsSummary" class="cards simple-only"></div>
       <div id="studentsList"></div>
-      <div class="sh" data-perm="import"><span class="sh-t">Импорт данных</span>
+      <div class="sh adv-only" data-perm="import"><span class="sh-t">Импорт данных</span>
         <button class="b b-p" onclick="document.getElementById('importFile').click()">Загрузить таблицы (CSV / JSON)</button>
         <input type="file" id="importFile" accept=".csv,.json,.txt" multiple style="display:none" onchange="importFile(this)">
         <label class="muted" style="display:flex;gap:6px;align-items:center;cursor:pointer">
@@ -154,12 +156,42 @@
           <div class="fg"><label>Адрес проживания</label><input id="pfAddress" placeholder="Город, улица, дом, квартира"></div>
         </div>
         <div id="pfCustom"></div>
-        <div class="fg"><label>Семья и быт</label>
-          <textarea id="pfFamily" rows="6" placeholder="Родители и другие члены семьи, братья и сёстры, жилищные условия, особенности воспитания и быта"></textarea>
+        <div class="sec-t" style="margin-top:6px">Семья и быт для официальной характеристики</div>
+        <div class="form-grid" style="margin-top:8px">
+          <div class="fg"><label>Мать (ФИО, год рождения, занятость)</label><input id="pfMother" placeholder="Петрова Мария Ивановна, 1985, учитель"></div>
+          <div class="fg"><label>Отец (ФИО, год рождения, занятость)</label><input id="pfFather" placeholder="Петров Иван Сергеевич, 1983, инженер"></div>
+          <div class="fg"><label>Братья и сёстры</label><input id="pfSiblings" placeholder="Младшая сестра Анна, 2015 г. р."></div>
+          <div class="fg"><label>Условия воспитания и быта</label><input id="pfLiving" placeholder="Полная семья, отдельная комната, помощь с учёбой"></div>
         </div>
+        <details class="ocr-advanced" style="margin-bottom:8px">
+          <summary>Дополнительные сведения о семье (свободный текст)</summary>
+          <div class="fg" style="margin-top:8px"><textarea id="pfFamily" rows="4" placeholder="Любые дополнительные факты о семье, которые пригодятся для характеристики"></textarea></div>
+        </details>
         <button class="b b-p" onclick="saveProfile()">Сохранить профиль</button>
+        <button class="b b-r" id="pfDeleteBtn" onclick="deleteCurrentStudent()">Удалить ученика</button>
         <div class="hint">Эти сведения попадают в промпт анализа и в официальную характеристику. Заполняйте только те данные, которые нужны для работы.</div>
         <div id="pfMsg" class="output"></div>
+      </div>
+    </div>
+
+    <!-- ─────── Новый ученик (модалка) ─────── -->
+    <div id="mNewStudent" class="mbg">
+      <div class="md" onclick="event.stopPropagation()">
+        <div class="md-h">
+          <h2>Новый ученик</h2>
+          <button class="b" onclick="closeNewStudent()">Закрыть</button>
+        </div>
+        <div class="form-grid">
+          <div class="fg"><label>ФИО</label><input id="nsName" placeholder="Виктория Вересаева"></div>
+          <div class="fg"><label>Класс / группа</label><input id="nsGroup" placeholder="7А"></div>
+          <div class="fg"><label>Школа</label><input id="nsSchool" placeholder="МБОУ «Школа № 12 г. Примерска»"></div>
+          <div class="fg"><label>Класс обучения (1–11)</label><input id="nsGrade" type="number" min="1" max="11"></div>
+          <div class="fg adv-only"><label>Эл. почта</label><input id="nsEmail" type="email"></div>
+          <div class="fg adv-only"><label>ID ученика (необязательно)</label><input id="nsExternal" placeholder="AUTO"></div>
+        </div>
+        <button class="b b-p" onclick="createStudent()">Создать ученика</button>
+        <div class="hint">После создания откроется карточка — там можно заполнить дату рождения, адрес, семью и дополнительные сведения.</div>
+        <div id="nsMsg" class="output"></div>
       </div>
     </div>
 
@@ -218,10 +250,20 @@
             <div id="ocrAiText" class="ocr-recognized-text" style="margin-top:6px"></div>
           </details>
           <div id="ocrManualBlock" style="display:none;margin-top:12px">
-            <div class="fg"><label>Ученик</label>
+            <div class="fg"><label>Ученик из базы</label>
               <select id="ocrStudent"></select>
             </div>
-            <div class="hint" id="ocrManualHint">Ученик не определён автоматически — выберите его, и документ сразу добавится в галерею и портфолио.</div>
+            <div class="hint" id="ocrManualHint">Ученик не определён автоматически — выберите его в списке или создайте нового, и документ сразу добавится в галерею и портфолио.</div>
+            <div id="ocrCreateBlock" class="ocr-new-student">
+              <div class="sec-t" style="margin-top:12px">Ученика нет в базе? Создать нового</div>
+              <div class="form-grid">
+                <div class="fg"><label>ФИО</label><input id="ocrNewName" placeholder="Виктория Вересаева"></div>
+                <div class="fg"><label>Класс / группа</label><input id="ocrNewGroup" placeholder="7А"></div>
+                <div class="fg"><label>Школа</label><input id="ocrNewSchool" placeholder="МБОУ «Школа № 12 г. Примерска»"></div>
+              </div>
+              <button class="b b-p" id="ocrCreateBtn" onclick="createStudentAndApplyOcr()">Создать ученика и добавить грамоту</button>
+              <div id="ocrCreateMsg" class="output"></div>
+            </div>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px">
             <button class="b b-p" id="ocrOpenStudentBtn" style="display:none" onclick="openAppliedStudent()">Открыть ученика</button>
@@ -253,14 +295,14 @@
         <button class="b" data-perm="export" onclick="exportUrl('analyses.csv')">Скачать историю анализов (CSV)</button>
       </div>
       <div class="grid2">
-        <div class="panel">
+        <div class="panel adv-only">
           <h3>Разбор ученика</h3>
           <div class="fg"><label>Ученик</label><select id="anStudent"></select></div>
           <div class="fg"><label>Особый фокус (необязательно)</label><input id="anFocus" placeholder="например: подготовка к экзамену"></div>
           <button class="b b-p" onclick="analyzeStudent()">Сгенерировать разбор</button>
           <div class="hint">В промпт попадает вся статистика ученика: предметы, оценки, динамика по месяцам, последние работы.</div>
         </div>
-        <div class="panel">
+        <div class="panel adv-only">
           <h3>Сравнение двух учеников</h3>
           <div class="fg"><label>Ученик A</label><select id="anA"></select></div>
           <div class="fg"><label>Ученик B</label><select id="anB"></select></div>
@@ -271,14 +313,18 @@
       <div class="panel">
         <div class="panel-h">
           <h3>Официальная характеристика</h3>
-          <button class="b" onclick="copyOutput('chOutput')">Копировать текст</button>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button class="b" data-perm="import" onclick="openProfileForCharacteristic()">Профиль и семья</button>
+            <button class="b" onclick="downloadCharacteristic()">Скачать .txt</button>
+            <button class="b" onclick="copyOutput('chOutput')">Копировать текст</button>
+          </div>
         </div>
         <div class="fg"><label>Ученик</label><select id="chStudent"></select></div>
         <button class="b b-p" onclick="analyzeCharacteristic()">Сгенерировать характеристику</button>
-        <div class="hint">Документ по официальной структуре: общие сведения, семья и быт, успеваемость, интересы, особенности характера, отношения, внешний вид, семейное воспитание, профилактический учёт, подпись и дата. Примеры из «Настроек» задают стиль, но не подменяют факты.</div>
+        <div class="hint">Документ по официальной структуре: общие сведения, семья и быт, успеваемость, интересы, особенности характера, отношения, внешний вид, семейное воспитание, профилактический учёт, подпись и дата. Для раздела «Семья» заполните профиль ученика — поля «Мать», «Отец», «Братья и сёстры», «Условия воспитания». Примеры из «Настроек» задают стиль, но не подменяют факты.</div>
         <div id="chOutput" class="output"></div>
       </div>
-      <div class="panel">
+      <div class="panel adv-only">
         <div class="panel-h">
           <h3>Свободный вопрос по ученику</h3>
         </div>
@@ -287,7 +333,7 @@
         <button class="b b-p" onclick="askQuestion()">Спросить</button>
         <div id="fqAnswer" class="output"></div>
       </div>
-      <div class="panel">
+      <div class="panel adv-only">
         <h3>Результат</h3>
         <div id="anOutput" class="output"></div>
       </div>
@@ -299,6 +345,15 @@
         <span class="sh-t">Бенчмарки моделей</span>
         <button class="b" onclick="loadBench()">Обновить</button>
         <button class="b" data-perm="export" onclick="download('/api/v1/benchmarks/export.csv')">Скачать CSV</button>
+      </div>
+
+      <div class="panel">
+        <div class="panel-h">
+          <h3>Приоритет моделей по оценкам</h3>
+          <button class="b" onclick="loadBench()">Обновить</button>
+        </div>
+        <p class="muted">Ставьте звёзды ответам моделей и перегенерируйте ответ, если хотите проверить ещё раз. Оценки, повторы и метрики сохраняются автоматически: модель с лучшей средней оценкой и меньшим числом ошибок поднимается выше.</p>
+        <div id="bmPriority"></div>
       </div>
 
       <div class="panel" data-perm="models">
@@ -468,7 +523,7 @@
       <div class="panel">
         <div id="usersList"></div>
         <div class="hint">
-          Права: <b>view</b> — просмотр данных, <b>analyze</b> — запросы к ИИ, <b>import</b> — загрузка таблиц,
+          Права: <b>view</b> — просмотр данных, <b>analyze</b> — запросы к ИИ, <b>import</b> — ученики, оценки, записи, портфолио, сканы и импорт,
           <b>export</b> — скачивание таблиц, <b>models</b> — модели, движок и параметры генерации, <b>users</b> — управление пользователями.
           Лимиты считаются по запросам к ИИ за скользящий час и за 24 часа.
         </div>
@@ -490,10 +545,10 @@
             </select>
           </div>
           <div class="fg"><label>Режим интерфейса</label>
-            <label class="check"><input type="checkbox" id="setSimple" onchange="toggleSimple(this.checked)"> Простой режим (скрыть сложные разделы)</label>
+            <label class="check"><input type="checkbox" id="setSimple" onchange="toggleSimple(this.checked)"> Простой режим (рекомендуется для обычной работы)</label>
           </div>
         </div>
-        <div class="hint">Простой режим оставляет только обзор, учеников, сканирование, статистику, анализ ИИ и базовые настройки. Переключить его можно кнопкой в шапке.</div>
+        <div class="hint">Простой режим оставляет только самое нужное: ученики и оценки, сканирование грамот, официальная характеристика и базовые настройки. Питание, поведение, бенчмарки, модели и импорт скрыты — их можно включить полным режимом. Переключить режим можно кнопкой в шапке.</div>
       </div>
       <div class="grid2 adv-only" data-perm="models">
         <div class="panel">

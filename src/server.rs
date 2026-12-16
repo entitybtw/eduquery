@@ -83,8 +83,11 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/overview", get(overview))
         .route("/api/v1/groups", get(groups))
         // ── ученики ──
-        .route("/api/v1/students", get(list_students))
-        .route("/api/v1/students/{id}", get(get_student))
+        .route("/api/v1/students", get(list_students).post(create_student_handler))
+        .route(
+            "/api/v1/students/{id}",
+            get(get_student).delete(delete_student_handler),
+        )
         .route("/api/v1/students/{id}/context", get(student_context))
         .route("/api/v1/students/{id}/profile", post(update_student_profile))
         .route("/api/v1/students/{id}/records", post(add_record))
@@ -115,6 +118,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/benchmarks/status", get(bench::bench_status))
         .route("/api/v1/benchmarks/export.csv", get(bench::export_benchmarks))
         .route("/api/v1/benchmarks/results/{id}/rating", post(bench::rate_result))
+        .route("/api/v1/benchmarks/results/{id}/regenerate", post(bench::regenerate_result))
         .route(
             "/api/v1/benchmarks/{id}",
             get(bench::get_benchmark).delete(bench::delete_benchmark),
@@ -212,7 +216,8 @@ fn required_perm(method: &axum::http::Method, path: &str) -> Need {
         "/api/v1/engine/install" => Need::Perm("models"),
         "/api/v1/import" | "/api/v1/seed" | "/api/v1/import/template.csv" => Need::Perm("import"),
         p if p.starts_with("/api/v1/records/") => Need::Perm("import"),
-        p if p.starts_with("/api/v1/students/") && method == Method::POST => Need::Perm("import"),
+        "/api/v1/students" if !read => Need::Perm("import"),
+        p if p.starts_with("/api/v1/students/") && !read => Need::Perm("import"),
         p if p.starts_with("/api/v1/columns") => {
             if read { Need::Any } else { Need::Perm("import") }
         }
@@ -491,6 +496,33 @@ async fn get_student(State(state): State<Arc<AppState>>, Path(id): Path<i64>) ->
             tracing::error!("get_student: {e}");
             json_err(&format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR)
         }
+    }
+}
+
+/// Создать ученика вручную или из скана документа.
+async fn create_student_handler(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<students::NewStudent>,
+) -> Response {
+    match students::create_student(&state.db, &req) {
+        Ok(id) => match students::get_student(&state.db, id) {
+            Ok(Some(d)) => Json(json!({"status": "ok", "id": id, "student": d.summary})).into_response(),
+            Ok(None) => json_err("ученик создан, но не найден", StatusCode::INTERNAL_SERVER_ERROR),
+            Err(e) => json_err(&format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
+        },
+        Err(e) => json_err(&format!("{e}"), StatusCode::BAD_REQUEST),
+    }
+}
+
+/// Удалить ученика вместе с его записями.
+async fn delete_student_handler(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Response {
+    match students::delete_student(&state.db, id) {
+        Ok(true) => Json(json!({"status": "ok"})).into_response(),
+        Ok(false) => json_err("ученик не найден", StatusCode::NOT_FOUND),
+        Err(e) => json_err(&format!("не удалось удалить ученика: {e}"), StatusCode::BAD_REQUEST),
     }
 }
 

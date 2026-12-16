@@ -17,6 +17,7 @@ const ocr = {
   applied: false,
   appliedStudentId: null,
   appliedStudentName: null,
+  createdStudentName: null,
 };
 
 const OCR_FIELD_ORDER = [
@@ -107,13 +108,17 @@ function ocrFallbackSummary(f) {
       !/^(грамота|диплом|сертификат|благодарность|медаль|достижение)$/i.test(title)) {
     s += ' «' + title + '»';
   }
-  if (f.student_name) s += ' — ' + f.student_name;
-  if (f.result) s += ', результат: ' + f.result;
-  if (f.subject) s += ', предмет: ' + f.subject;
-  if (f.date) s += ', дата: ' + f.date;
-  if (f.school) s += ', организация: ' + f.school;
-  if (f.comment) s += '. ' + f.comment;
+  if (f.student_name) s += ' — документ ученика: ' + f.student_name;
+  if (f.group_name) s += ', класс/группа: ' + f.group_name;
+  if (f.school) s += ', школа/организация: ' + f.school;
+  const details = [];
+  if (f.result) details.push('Результат или награда: ' + f.result);
+  if (f.subject) details.push('Предмет или тема: ' + f.subject);
+  if (f.level) details.push('Уровень: ' + f.level);
+  if (f.date) details.push('Дата документа: ' + f.date);
+  if (f.comment) details.push('Дополнительно: ' + f.comment);
   if (!/[.!?]$/.test(s)) s += '.';
+  if (details.length) s += ' ' + details.join('. ') + '.';
   return s;
 }
 
@@ -128,6 +133,8 @@ function ocrUpdateApplyUi() {
   const openBtn = ocrEl('ocrOpenStudentBtn');
   const sel = ocrEl('ocrStudent');
   const manualHint = ocrEl('ocrManualHint');
+  const createBlock = ocrEl('ocrCreateBlock');
+  const createBtn = ocrEl('ocrCreateBtn');
   if (ocr.applied) {
     if (manual) manual.style.display = 'none';
     if (openBtn) {
@@ -138,11 +145,16 @@ function ocrUpdateApplyUi() {
   }
   if (openBtn) openBtn.style.display = 'none';
   if (manual) manual.style.display = ocr.scanId ? '' : 'none';
+  if (createBlock) createBlock.style.display = (typeof can === 'function' && can('import')) ? '' : 'none';
+  if (createBtn) {
+    createBtn.disabled = !!ocr.applying;
+    createBtn.textContent = ocr.applying ? 'Добавляю…' : 'Создать ученика и добавить грамоту';
+  }
   if (sel) sel.disabled = !!ocr.applying;
   if (manualHint) {
     manualHint.textContent = ocr.applying
       ? 'Добавляю документ в галерею и портфолио…'
-      : 'Ученик не определён автоматически — выберите его, и документ сразу добавится в галерею и портфолио.';
+      : 'Ученик не определён автоматически — выберите его в списке или создайте нового, и документ сразу добавится в галерею и портфолио.';
   }
 }
 
@@ -157,9 +169,13 @@ function ocrResetResult(opts = {}) {
   ocr.applied = false;
   ocr.appliedStudentId = null;
   ocr.appliedStudentName = null;
+  ocr.createdStudentName = null;
   const card = ocrEl('ocrResultCard');
   if (card) card.style.display = 'none';
   ocrSetNotice('');
+  ['ocrNewName', 'ocrNewGroup', 'ocrNewSchool'].forEach((id) => ocrSetVal(id, ''));
+  const cmsg = ocrEl('ocrCreateMsg');
+  if (cmsg) { cmsg.textContent = ''; cmsg.className = 'output'; }
   const sum = ocrEl('ocrResultSummary');
   if (sum) sum.textContent = '';
   const meta = ocrEl('ocrResultMeta');
@@ -241,12 +257,24 @@ function ocrFillResult(scan, analysis, opts = {}) {
   }
 
   if (ocr.applied) {
-    const msg = `Документ добавлен в галерею и портфолио: <b>${esc(ocr.appliedStudentName || 'ученик')}</b>.`;
-    ocrSetNotice(msg, 'notice notice-ok');
+    if (ocr.createdStudentName && ocr.createdStudentName === ocr.appliedStudentName) {
+      ocrSetNotice(`Ученик создан: <b>${esc(ocr.appliedStudentName)}</b> — документ добавлен в галерею и портфолио.`, 'notice notice-ok');
+    } else {
+      const msg = `Документ добавлен в галерею и портфолио: <b>${esc(ocr.appliedStudentName || 'ученик')}</b>.`;
+      ocrSetNotice(msg, 'notice notice-ok');
+    }
   } else if (opts.applyError) {
-    ocrSetNotice(`<span style="color:var(--bad)">Не удалось добавить автоматически: ${esc(opts.applyError)}. Выберите ученика в списке ниже.</span>`, 'notice');
+    ocrSetNotice(`<span style="color:var(--bad)">Не удалось добавить автоматически: ${esc(opts.applyError)}. Выберите ученика в списке ниже или создайте нового.</span>`, 'notice');
   } else if (opts.notice) {
     ocrSetNotice(opts.notice, 'notice');
+  }
+
+  if (!ocr.applied) {
+    const f2 = fields || {};
+    const setName = (id, v) => { const el = ocrEl(id); if (el) el.value = v == null ? '' : String(v); };
+    setName('ocrNewName', f2.student_name || '');
+    setName('ocrNewGroup', f2.group_name || '');
+    setName('ocrNewSchool', f2.school || '');
   }
 
   const tag = ocrEl('ocrResultTag');
@@ -533,6 +561,59 @@ async function applyOcr() {
   }
 }
 
+async function createStudentAndApplyOcr() {
+  if (ocr.applying || ocr.applied) return;
+  const full_name = ocrVal('ocrNewName');
+  if (!full_name) {
+    toast('Введите ФИО ученика', 'err');
+    const el = ocrEl('ocrNewName');
+    if (el) el.focus();
+    return;
+  }
+  if (!ocr.scanId) { toast('Сначала загрузите или сфотографируйте документ', 'err'); return; }
+  ocr.applying = true;
+  ocrUpdateApplyUi();
+  const msg = ocrEl('ocrCreateMsg');
+  if (msg) { msg.className = 'output'; msg.innerHTML = '<div class="busy"><div class="spin"></div>Создаю ученика и добавляю документ…</div>'; }
+  try {
+    const body = {
+      scan_id: ocr.scanId,
+      new_student: {
+        full_name: ocrVal('ocrNewName'),
+        group_name: ocrVal('ocrNewGroup'),
+        school: ocrVal('ocrNewSchool'),
+      },
+    };
+    if (ocr.selectedResultId) body.used_result_id = ocr.selectedResultId;
+    const r = await api('/api/v1/ocr/apply', { method: 'POST', body });
+    ocr.createdStudentName = r.student_name || full_name;
+    toast('Ученик создан, документ добавлен в галерею и портфолио', 'ok');
+    if (msg) msg.innerHTML = `<span style="color:var(--ok)">Ученик создан: ${esc(r.student_name)} — документ добавлен в галерею и портфолио.</span>`;
+    if (ocr.scanId) {
+      try {
+        const d = await api('/api/v1/ocr/scans/' + ocr.scanId);
+        const scan = d.scan || d;
+        ocr.currentScan = scan;
+        ocr.results = d.results || ocr.results;
+        ocrFillResult(scan, null, {});
+        renderOcrResults(ocr.results, scan);
+      } catch {
+        ocr.applied = true;
+        ocr.appliedStudentId = r.student_id;
+        ocr.appliedStudentName = r.student_name;
+        ocrUpdateApplyUi();
+      }
+    }
+    await Promise.all([loadOcrHistory(), loadStudents()]);
+  } catch (e) {
+    if (msg) { msg.className = 'output'; msg.innerHTML = '<span style="color:var(--bad)">' + esc(e.message) + '</span>'; }
+    toast('Ошибка: ' + e.message, 'err');
+  } finally {
+    ocr.applying = false;
+    ocrUpdateApplyUi();
+  }
+}
+
 function openAppliedStudent() {
   if (ocr.appliedStudentId != null) openStudent(ocr.appliedStudentId);
 }
@@ -664,6 +745,7 @@ async function openOcrScan(id) {
     ocr.applied = false;
     ocr.appliedStudentId = null;
     ocr.appliedStudentName = null;
+    ocr.createdStudentName = null;
     ocrSetVal('ocrText', scan.ocr_text || '');
     const img = ocrEl('ocrPreview');
     const wrap = ocrEl('ocrPreviewWrap');

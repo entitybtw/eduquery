@@ -160,7 +160,8 @@ function setOutput(el, text, loopDetected) {
 // ─────────────────────────────── Вкладки ───────────────────────────────
 
 const TABS = ['dashboard', 'students', 'ocr', 'stats', 'analyze', 'benchmarks', 'models', 'settings', 'users'];
-const SIMPLE_HIDDEN_TABS = ['benchmarks', 'models', 'users'];
+const SIMPLE_HIDDEN_TABS = ['dashboard', 'stats', 'benchmarks', 'models', 'users'];
+const SIMPLE_RECORD_KINDS = ['grade', 'portfolio'];
 
 function can(perm) {
   const a = state.me && state.me.account;
@@ -181,16 +182,34 @@ function tabAllowed(t) {
 
 function initSimpleMode() {
   const stored = localStorage.getItem('eq-simple');
-  state.simpleMode = stored === null ? !isAdmin() : stored === '1';
+  // Простой режим включён по умолчанию для всех — обычному пользователю не нужны
+  // бенчмарки, модели, питание и сложная статистика. Полный режим включается кнопкой.
+  state.simpleMode = stored === null ? true : stored === '1';
   applySimpleMode();
 }
 
 function applySimpleMode() {
   document.body.classList.toggle('simple', !!state.simpleMode);
   const btn = $('simpleToggle');
-  if (btn) btn.textContent = state.simpleMode ? 'Обычный вид' : 'Простой вид';
+  if (btn) btn.textContent = state.simpleMode ? 'Полный режим' : 'Простой режим';
   const cb = $('setSimple');
   if (cb) cb.checked = !!state.simpleMode;
+  const analyzeTab = document.querySelector('.ntb[data-tab="analyze"]');
+  if (analyzeTab) analyzeTab.textContent = state.simpleMode ? 'Характеристика' : 'Анализ ИИ';
+  const kindSel = $('rcKind');
+  if (kindSel) {
+    let changed = false;
+    Array.from(kindSel.options).forEach((opt) => {
+      const simpleHidden = state.simpleMode && !SIMPLE_RECORD_KINDS.includes(opt.value);
+      opt.hidden = simpleHidden;
+      opt.disabled = simpleHidden;
+    });
+    if (state.simpleMode && !SIMPLE_RECORD_KINDS.includes(kindSel.value)) {
+      kindSel.value = 'grade';
+      changed = true;
+    }
+    if (changed && typeof rcKindChanged === 'function') rcKindChanged();
+  }
 }
 
 function toggleSimple(value) {
@@ -203,6 +222,10 @@ function toggleSimple(value) {
   if (state.simpleMode && cur && SIMPLE_HIDDEN_TABS.includes(cur)) {
     const first = TABS.find((t) => tabAllowed(t) && !SIMPLE_HIDDEN_TABS.includes(t) && t !== 'users');
     if (first) tab(first);
+  } else if (cur === 'students') {
+    loadStudents();
+  } else if (cur === 'analyze') {
+    loadStudents();
   }
 }
 
@@ -222,6 +245,12 @@ function tab(name) {
   if (!tabAllowed(name)) { toast('Нет прав для этого раздела', 'err'); return; }
   document.querySelectorAll('.ntb').forEach((b) =>
     b.classList.toggle('a', b.dataset.tab === name));
+  const activeBtn = document.querySelector(`.ntb[data-tab="${name}"]`);
+  const navTabs = activeBtn && activeBtn.parentElement;
+  if (activeBtn && navTabs && navTabs.scrollWidth > navTabs.clientWidth) {
+    const left = activeBtn.offsetLeft - (navTabs.clientWidth - activeBtn.offsetWidth) / 2;
+    navTabs.scrollTo({ left: Math.max(0, left), behavior: 'smooth' });
+  }
   TABS.forEach((t) => {
     $('p-' + t).style.display = t === name ? '' : 'none';
   });
@@ -303,8 +332,9 @@ async function boot() {
   const visible = TABS.filter((t) => tabAllowed(t) && !(state.simpleMode && SIMPLE_HIDDEN_TABS.includes(t)) && t !== 'users');
   const fallback = TABS.filter((t) => tabAllowed(t) && t !== 'users');
   const first = visible[0] || fallback[0];
-  tab(can('view') ? 'dashboard' : (first || 'models'));
-  if (can('view')) await loadOverview();
+  const startTab = state.simpleMode ? (first || 'students') : (can('view') ? 'dashboard' : (first || 'models'));
+  tab(startTab);
+  if (can('view') && startTab === 'dashboard') await loadOverview();
   await loadCatalog();
 
   // Первый запуск: движок llama.cpp ещё не установлен.
@@ -426,14 +456,49 @@ async function loadStudents() {
       sel.dataset.loaded = '1';
     }
 
+    const simple = !!state.simpleMode;
+    const summaryEl = $('studentsSummary');
+    if (summaryEl) {
+      if (simple && state.students.length) {
+        const grades = state.students.map((s) => s.avg_grade).filter((v) => v != null);
+        const avg = grades.length ? grades.reduce((a, b) => a + b, 0) / grades.length : null;
+        const portfolio = state.students.reduce((a, s) => a + (s.portfolio || 0), 0);
+        summaryEl.innerHTML = [
+          ['Учеников', state.students.length, 'в базе'],
+          ['Средний балл', avg != null ? (Math.round(avg * 100) / 100).toString().replace('.', ',') : '—', 'по 5-балльной шкале'],
+          ['Портфолио', portfolio, 'грамот и достижений'],
+        ].map(([k, v, sub]) => `<div class="card"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${sub}</div></div>`).join('');
+      } else {
+        summaryEl.innerHTML = '';
+      }
+    }
     const customCols = (state.columns || []).filter((c) => c.show_in_table);
     if (!state.students.length) {
-      $('studentsList').innerHTML = '<div class="empty">Ученики не найдены. Сгенерируйте демо-данные или импортируйте файл.</div>';
+      $('studentsList').innerHTML = `<div class="empty">${simple
+        ? 'Ученики не найдены. Нажмите «Добавить ученика», чтобы создать первого.'
+        : 'Ученики не найдены. Сгенерируйте демо-данные или импортируйте файл.'}</div>`;
+    } else if (simple) {
+      $('studentsList').innerHTML = `<div class="list table-wrap"><table>
+        <thead><tr>
+          <th>Ученик</th><th>Класс</th>
+          <th class="num" title="Средний балл по выставленным оценкам">Ср. балл</th>
+          <th class="num">Портфолио</th><th></th>
+        </tr></thead><tbody>` +
+        state.students.map((s) => `<tr>
+          <td><b>${esc(s.full_name)}</b><br><span class="mono">${esc(s.external_id)}</span></td>
+          <td>${esc(s.group_name) || '—'}</td>
+          <td class="num"><b>${s.avg_grade != null ? (Math.round(s.avg_grade * 10) / 10).toString().replace('.', ',') : '—'}</b></td>
+          <td class="num">${s.portfolio}</td>
+          <td style="text-align:right;white-space:nowrap">
+            ${can('import') ? `<button class="b b-sm b-p" onclick="openRecord(${s.id}, 'grade')" title="Поставить оценку">Оценка</button>` : ''}
+            <button class="b b-sm" onclick="openStudent(${s.id})">Открыть</button>
+          </td>
+        </tr>`).join('') + '</tbody></table></div>';
     } else {
       $('studentsList').innerHTML = `<div class="list table-wrap"><table>
         <thead><tr>
           <th>Ученик</th><th>Группа</th><th>Школа</th>
-          <th class="num" title="Средняя оценка">Оценка</th><th class="num">Результат</th>
+          <th class="num" title="Средний балл по выставленным оценкам">Ср. балл</th><th class="num">Результат</th>
           <th class="num" title="Пропущено уроков (без уважительной причины)">Пропуски</th>
           <th class="num">Портфолио</th><th class="num" title="Замечания и нарушения">Замечания</th>
           <th class="num" title="Доля дней, когда питался">Питание</th>
@@ -457,6 +522,7 @@ async function loadStudents() {
           <td class="family-cell" title="${esc([s.birth_date, s.address, s.family].filter(Boolean).join(' · '))}">${esc(s.family || '—')}</td>
           <td class="muted">${esc(fmtDate(s.last_activity))}</td>
           <td style="text-align:right;white-space:nowrap">
+            ${can('import') ? `<button class="b b-sm" onclick="openRecord(${s.id}, 'grade')" title="Поставить оценку">Оценка</button>` : ''}
             <button class="b b-sm" onclick="openStudent(${s.id})">Открыть</button>
             ${can('analyze') ? `<button class="b b-sm b-p" onclick="quickAnalyze(${s.id})">ИИ</button>` : ''}
           </td>
@@ -505,25 +571,39 @@ async function openStudent(id) {
     const spark = d.timeline.length ? `<div class="spark">` + d.timeline.map((t) =>
       `<div style="height:${Math.round((t.count / maxRatio) * 100)}%" title="${esc(t.period)}: ${t.count}"><span>${esc(t.period.slice(5))}</span></div>`).join('') + `</div>` : '';
 
-    let html = `<div class="cards">
-      <div class="card"><div class="k">Средняя оценка</div><div class="v">${s.avg_grade != null ? (Math.round(s.avg_grade * 100) / 100).toString().replace('.', ',') : '—'}</div></div>
-      <div class="card"><div class="k">Результат за работы</div><div class="v">${pct(s.avg_ratio)}</div></div>
-      <div class="card"><div class="k">Пропущено уроков</div><div class="v">${s.absences}</div><div class="s">без уважительной причины: ${s.absences_unexcused}</div></div>
-      <div class="card"><div class="k">Портфолио</div><div class="v">${s.portfolio}</div></div>
-      <div class="card"><div class="k">Поощрений / замечаний</div><div class="v">${s.praises} / ${s.remarks}</div></div>
-      <div class="card"><div class="k">Время на работы</div><div class="v">${s.total_minutes != null ? Math.round(s.total_minutes / 60) + ' ч' : '—'}</div></div>
-    </div>`;
+    const simple = !!state.simpleMode;
+    let html = '';
+    if (simple) {
+      const docsCount = (d.documents || []).length;
+      html += `<div class="cards">
+        <div class="card"><div class="k">Средний балл</div><div class="v">${s.avg_grade != null ? (Math.round(s.avg_grade * 100) / 100).toString().replace('.', ',') : '—'}</div><div class="s">по 5-балльной шкале</div></div>
+        <div class="card"><div class="k">Портфолио</div><div class="v">${s.portfolio}</div><div class="s">грамот и достижений</div></div>
+        <div class="card"><div class="k">Документы</div><div class="v">${docsCount}</div><div class="s">фото в галерее</div></div>
+      </div>`;
+    } else {
+      html += `<div class="cards">
+        <div class="card"><div class="k">Средняя оценка</div><div class="v">${s.avg_grade != null ? (Math.round(s.avg_grade * 100) / 100).toString().replace('.', ',') : '—'}</div></div>
+        <div class="card"><div class="k">Результат за работы</div><div class="v">${pct(s.avg_ratio)}</div></div>
+        <div class="card"><div class="k">Пропущено уроков</div><div class="v">${s.absences}</div><div class="s">без уважительной причины: ${s.absences_unexcused}</div></div>
+        <div class="card"><div class="k">Портфолио</div><div class="v">${s.portfolio}</div></div>
+        <div class="card"><div class="k">Поощрений / замечаний</div><div class="v">${s.praises} / ${s.remarks}</div></div>
+        <div class="card"><div class="k">Время на работы</div><div class="v">${s.total_minutes != null ? Math.round(s.total_minutes / 60) + ' ч' : '—'}</div></div>
+      </div>`;
+    }
 
     const famRows = [];
     if (s.school) famRows.push(['Школа', s.school]);
     if (s.birth_date) famRows.push(['Дата рождения', s.birth_date]);
     if (s.address) famRows.push(['Адрес', s.address]);
     if (s.family) famRows.push(['Семья и быт', s.family]);
-    html += `<div class="sec"><div class="sec-t" style="display:flex;align-items:center;justify-content:space-between;gap:10px">
-      <span>Семья и быт</span>${can('import') ? `<button class="b b-sm" onclick="openProfile(${s.id})">Изменить профиль</button>` : ''}</div>`;
+    html += `<div class="sec"><div class="sec-t" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
+      <span>Профиль, семья и быт</span>${can('import') ? `<button class="b b-sm" onclick="openProfile(${s.id})">Заполнить профиль и семью</button>` : ''}</div>`;
     html += famRows.length
       ? `<dl class="kv family-kv">` + famRows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('') + '</dl>'
       : '<div class="muted">Сведения не заполнены. Добавьте школу, дату рождения, адрес и информацию о семье.</div>';
+    if (!s.family || !s.family.trim()) {
+      html += `<div class="notice" style="margin-top:8px">Семья не заполнена. Укажите родителей, братьев и сестёр, условия воспитания — эти данные попадут в официальную характеристику.</div>`;
+    }
     html += '</div>';
 
     const customRows = Object.entries(s.custom || {}).filter(([, v]) => v && String(v).trim());
@@ -533,53 +613,55 @@ async function openStudent(id) {
         customRows.map(([k, v]) => `<dt>${esc(titles[k] || k)}</dt><dd>${esc(v)}</dd>`).join('') + '</dl></div>';
     }
 
-    if (d.strengths.length) {
-      html += `<div class="sec"><div class="sec-t">Сильные стороны</div><ul>` +
-        d.strengths.map((s) => `<li>${esc(s)}</li>`).join('') + '</ul></div>';
-    }
-    if (d.weaknesses.length) {
-      html += `<div class="sec"><div class="sec-t">Зоны внимания</div><ul>` +
-        d.weaknesses.map((s) => `<li>${esc(s)}</li>`).join('') + '</ul></div>';
-    }
+    if (!simple) {
+      if (d.strengths.length) {
+        html += `<div class="sec"><div class="sec-t">Сильные стороны</div><ul>` +
+          d.strengths.map((s) => `<li>${esc(s)}</li>`).join('') + '</ul></div>';
+      }
+      if (d.weaknesses.length) {
+        html += `<div class="sec"><div class="sec-t">Зоны внимания</div><ul>` +
+          d.weaknesses.map((s) => `<li>${esc(s)}</li>`).join('') + '</ul></div>';
+      }
 
-    if (d.by_subject.length) {
-      html += `<div class="sec"><div class="sec-t">По предметам</div><table><thead><tr>
-        <th>Предмет</th><th class="num">Работ</th><th class="num">Результат</th><th class="num">Время</th><th style="width:110px"></th>
-        </tr></thead><tbody>` + d.by_subject.map((s) => `<tr>
-          <td>${esc(s.subject)}</td>
-          <td class="num">${s.count}</td>
-          <td class="num">${pct(s.avg_ratio)}</td>
-          <td class="num">${s.total_minutes != null ? Math.round(s.total_minutes) + ' мин' : '—'}</td>
-          <td><div class="bar"><i class="${barClass(s.avg_ratio)}" style="width:${Math.round((s.avg_ratio || 0) * 100)}%"></i></div></td>
-        </tr>`).join('') + '</tbody></table></div>';
-    }
+      if (d.by_subject.length) {
+        html += `<div class="sec"><div class="sec-t">По предметам</div><table><thead><tr>
+          <th>Предмет</th><th class="num">Работ</th><th class="num">Результат</th><th class="num">Время</th><th style="width:110px"></th>
+          </tr></thead><tbody>` + d.by_subject.map((s) => `<tr>
+            <td>${esc(s.subject)}</td>
+            <td class="num">${s.count}</td>
+            <td class="num">${pct(s.avg_ratio)}</td>
+            <td class="num">${s.total_minutes != null ? Math.round(s.total_minutes) + ' мин' : '—'}</td>
+            <td><div class="bar"><i class="${barClass(s.avg_ratio)}" style="width:${Math.round((s.avg_ratio || 0) * 100)}%"></i></div></td>
+          </tr>`).join('') + '</tbody></table></div>';
+      }
 
-    if (d.timeline.length) {
-      html += `<div class="sec"><div class="sec-t">Динамика по месяцам</div>` + spark + `
-        <table style="margin-top:20px"><thead><tr><th>Месяц</th><th class="num">Активностей</th><th class="num">Результат</th></tr></thead><tbody>` +
-        d.timeline.map((t) => `<tr><td>${esc(t.period)}</td><td class="num">${t.count}</td><td class="num">${pct(t.avg_ratio)}</td></tr>`).join('') +
-        '</tbody></table></div>';
-    }
+      if (d.timeline.length) {
+        html += `<div class="sec"><div class="sec-t">Динамика по месяцам</div>` + spark + `
+          <table style="margin-top:20px"><thead><tr><th>Месяц</th><th class="num">Активностей</th><th class="num">Результат</th></tr></thead><tbody>` +
+          d.timeline.map((t) => `<tr><td>${esc(t.period)}</td><td class="num">${t.count}</td><td class="num">${pct(t.avg_ratio)}</td></tr>`).join('') +
+          '</tbody></table></div>';
+      }
 
-    if (d.recent.length) {
-      html += `<div class="sec"><div class="sec-t">Последние работы</div><table><thead><tr>
-        <th>Дата</th><th>Тип</th><th>Работа</th><th>Предмет</th><th class="num">Баллы</th><th>Статус</th>
-        </tr></thead><tbody>` + d.recent.slice(0, 30).map((a) => `<tr>
-          <td class="muted">${esc(fmtDate(a.occurred_at))}</td>
-          <td class="muted">${esc(kindLabel(a.kind))}</td>
-          <td>${esc(a.title)}</td>
-          <td>${esc(a.subject)}</td>
-          <td class="num">${a.score != null && a.max_score ? a.score + '/' + a.max_score : '—'}</td>
-          <td>${statusTag(a.status)}</td>
-        </tr>`).join('') + '</tbody></table></div>';
+      if (d.recent.length) {
+        html += `<div class="sec"><div class="sec-t">Последние работы</div><table><thead><tr>
+          <th>Дата</th><th>Тип</th><th>Работа</th><th>Предмет</th><th class="num">Баллы</th><th>Статус</th>
+          </tr></thead><tbody>` + d.recent.slice(0, 30).map((a) => `<tr>
+            <td class="muted">${esc(fmtDate(a.occurred_at))}</td>
+            <td class="muted">${esc(kindLabel(a.kind))}</td>
+            <td>${esc(a.title)}</td>
+            <td>${esc(a.subject)}</td>
+            <td class="num">${a.score != null && a.max_score ? a.score + '/' + a.max_score : '—'}</td>
+            <td>${statusTag(a.status)}</td>
+          </tr>`).join('') + '</tbody></table></div>';
+      }
     }
 
     html += studentExtras(d);
 
     html += `<div class="sec" style="display:flex;gap:8px;flex-wrap:wrap">
-      ${can('analyze') ? `<button class="b b-p" onclick="analyzeStudent(${s.id})">Полный разбор (ИИ)</button>
-      <button class="b" onclick="characteristicFor(${s.id})">Официальная характеристика</button>
-      <button class="b" onclick="askAbout(${s.id})">Задать вопрос</button>` : ''}
+      ${can('analyze') ? `${simple ? '' : `<button class="b b-p" onclick="analyzeStudent(${s.id})">Полный разбор (ИИ)</button>`}
+      <button class="b ${simple ? 'b-p' : ''}" onclick="characteristicFor(${s.id})">Официальная характеристика</button>
+      ${simple ? '' : `<button class="b" onclick="askAbout(${s.id})">Задать вопрос</button>`}` : ''}
       ${can('import') ? `<button class="b" onclick="openProfile(${s.id})">Изменить профиль</button>` : ''}
     </div>`;
 
@@ -623,6 +705,40 @@ function openStudentDocument(scanId) {
 
 let profileStudentId = null;
 
+function parseFamilyFields(text) {
+  const out = { mother: '', father: '', siblings: '', living: '', extra: '' };
+  const rest = [];
+  for (const raw of String(text || '').split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    const m = line.match(/^(Мать|Отец|Братья и сёстры|Условия воспитания и быта)\s*:\s*(.*)$/i);
+    if (!m) { rest.push(line); continue; }
+    const key = m[1].toLowerCase();
+    if (key === 'мать') out.mother = m[2].trim();
+    else if (key === 'отец') out.father = m[2].trim();
+    else if (key.startsWith('братья')) out.siblings = m[2].trim();
+    else out.living = m[2].trim();
+  }
+  out.extra = rest.join('\n');
+  return out;
+}
+
+function composeFamilyFields() {
+  const lines = [];
+  const add = (label, id) => {
+    const el = $(id);
+    const v = el ? el.value.trim() : '';
+    if (v) lines.push(`${label}: ${v}`);
+  };
+  add('Мать', 'pfMother');
+  add('Отец', 'pfFather');
+  add('Братья и сёстры', 'pfSiblings');
+  add('Условия воспитания и быта', 'pfLiving');
+  const extra = ($('pfFamily') && $('pfFamily').value.trim()) || '';
+  if (extra) lines.push(extra);
+  return lines.join('\n');
+}
+
 async function openProfile(id) {
   const sid = id || (state.currentStudent && state.currentStudent.summary.id);
   if (!sid) { toast('Сначала откройте ученика', 'err'); return; }
@@ -644,8 +760,15 @@ async function openProfile(id) {
     $('pfBirth').value = s.birth_date || '';
     $('pfEmail').value = s.email || '';
     $('pfAddress').value = s.address || '';
-    $('pfFamily').value = s.family || '';
+    const fam = parseFamilyFields(s.family || '');
+    $('pfMother').value = fam.mother;
+    $('pfFather').value = fam.father;
+    $('pfSiblings').value = fam.siblings;
+    $('pfLiving').value = fam.living;
+    $('pfFamily').value = fam.extra;
     renderProfileCustom(s.custom || {});
+    const delBtn = $('pfDeleteBtn');
+    if (delBtn) delBtn.style.display = can('import') ? '' : 'none';
     $('pfMsg').textContent = '';
     $('mProfile').classList.add('on');
   } catch (e) {
@@ -654,6 +777,68 @@ async function openProfile(id) {
 }
 
 function closeProfile() { $('mProfile').classList.remove('on'); }
+
+function openNewStudent() {
+  if (!can('import')) { toast('Нет прав для добавления учеников', 'err'); return; }
+  ['nsName', 'nsGroup', 'nsSchool', 'nsGrade', 'nsEmail', 'nsExternal'].forEach((id) => {
+    const el = $(id);
+    if (el) el.value = '';
+  });
+  const msg = $('nsMsg');
+  if (msg) { msg.textContent = ''; msg.className = 'output'; }
+  $('mNewStudent').classList.add('on');
+  setTimeout(() => { const el = $('nsName'); if (el) el.focus(); }, 30);
+}
+
+function closeNewStudent() { $('mNewStudent').classList.remove('on'); }
+
+async function createStudent() {
+  const full_name = $('nsName').value.trim();
+  if (!full_name) {
+    $('nsMsg').className = 'output';
+    $('nsMsg').innerHTML = '<span style="color:var(--bad)">Введите ФИО ученика</span>';
+    $('nsName').focus();
+    return;
+  }
+  const body = {
+    full_name,
+    group_name: $('nsGroup').value.trim(),
+    school: $('nsSchool').value.trim(),
+    email: $('nsEmail').value.trim(),
+  };
+  const ext = $('nsExternal').value.trim();
+  if (ext) body.external_id = ext;
+  const g = Math.round(+$('nsGrade').value || 0);
+  if (g >= 1 && g <= 11) body.grade = g;
+  try {
+    const r = await api('/api/v1/students', { method: 'POST', body });
+    closeNewStudent();
+    toast('Ученик создан', 'ok');
+    await loadStudents();
+    if (r && r.id) openStudent(r.id);
+  } catch (e) {
+    $('nsMsg').className = 'output';
+    $('nsMsg').innerHTML = '<span style="color:var(--bad)">' + esc(e.message) + '</span>';
+  }
+}
+
+async function deleteCurrentStudent() {
+  if (!profileStudentId) return;
+  const name = $('pfName') ? $('pfName').value.trim() : '';
+  if (!confirm(`Удалить ученика${name ? ' «' + name + '»' : ''} вместе со всеми его оценками, записями и портфолио? Это действие нельзя отменить.`)) return;
+  try {
+    await api('/api/v1/students/' + profileStudentId, { method: 'DELETE' });
+    const id = profileStudentId;
+    closeProfile();
+    if (state.currentStudent && state.currentStudent.summary.id === id) closeStudent();
+    toast('Ученик удалён', 'ok');
+    await loadStudents();
+    loadOverview();
+  } catch (e) {
+    $('pfMsg').className = 'output';
+    $('pfMsg').innerHTML = '<span style="color:var(--bad)">' + esc(e.message) + '</span>';
+  }
+}
 
 function renderProfileCustom(values) {
   const box = $('pfCustom');
@@ -694,7 +879,7 @@ async function saveProfile() {
     email: $('pfEmail').value.trim(),
     birth_date: $('pfBirth').value.trim(),
     address: $('pfAddress').value.trim(),
-    family: $('pfFamily').value.trim(),
+    family: composeFamilyFields(),
     custom,
   };
   const g = Math.round(+$('pfGrade').value || 0);
@@ -1331,8 +1516,10 @@ function requireModel() {
     return false;
   }
   if (!state.activeModel) {
-    toast('Сначала скачайте и активируйте модель во вкладке «Модели»', 'err');
-    tab('models');
+    toast(state.simpleMode
+      ? 'Модель ИИ не настроена — обратитесь к администратору или включите полный режим'
+      : 'Сначала скачайте и активируйте модель во вкладке «Модели»', 'err');
+    if (!state.simpleMode) tab('models');
     return false;
   }
   return true;
@@ -1387,6 +1574,29 @@ async function characteristicFor(id) {
   $('mStudent').classList.remove('on');
   tab('analyze');
   await analyzeCharacteristic();
+}
+
+function openProfileForCharacteristic() {
+  const sid = $('chStudent').value;
+  if (!sid) { toast('Выберите ученика', 'err'); return; }
+  openProfile(+sid);
+}
+
+function downloadCharacteristic() {
+  const el = $('chOutput');
+  const text = (el && (el.innerText || el.textContent)) || '';
+  if (!text.trim()) { toast('Сначала сгенерируйте характеристику', 'err'); return; }
+  const sel = $('chStudent');
+  const name = sel && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent.replace(/\s*\([^)]*\)\s*$/, '').trim() : 'ученик';
+  const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `Характеристика — ${name}.txt`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  toast('Файл характеристики скачан', 'ok');
 }
 
 async function analyzeCompare() {
@@ -1498,6 +1708,32 @@ function renderBenchHistory(runs) {
   </tr>`).join('') + '</tbody></table>';
 }
 
+function renderBenchPriority(list) {
+  const box = $('bmPriority');
+  if (!box) return;
+  if (!list || !list.length) {
+    box.innerHTML = '<div class="empty">Установленных моделей пока нет. Скачайте модель во вкладке «Модели».</div>';
+    return;
+  }
+  box.innerHTML = `<div class="table-wrap"><table><thead><tr>
+    <th>Место</th><th>Модель</th><th class="num">Оценка</th><th class="num">Оценок</th>
+    <th class="num">Бенчмарков</th><th class="num">Ошибок</th><th class="num">Циклов</th>
+    <th class="num">Повторов</th><th class="num">Ток/с</th><th class="num">Приоритет</th>
+  </tr></thead><tbody>` + list.map((m) => `<tr>
+    <td><b>#${m.rank}</b>${m.recommended ? ' <span class="tag tag-ok">рекомендуемая</span>' : ''}</td>
+    <td><b>${esc(m.model_name || m.model_id)}</b>${m.installed ? '' : ' <span class="tag tag-w">не установлена</span>'}
+      <div class="muted mono">${esc(m.model_id)}</div></td>
+    <td class="num" title="Средняя оценка по звёздам">${m.avg_rating != null ? '★ ' + fmtBm(m.avg_rating, 2) : '—'}</td>
+    <td class="num">${m.ratings || 0}</td>
+    <td class="num">${m.benchmark_ok || 0} / ${m.benchmark_runs || 0}</td>
+    <td class="num">${m.errors || 0}</td>
+    <td class="num">${m.loops || 0}</td>
+    <td class="num">${m.regenerations || 0}</td>
+    <td class="num">${m.avg_tps != null ? fmtBm(m.avg_tps) : '—'}</td>
+    <td class="num" title="Средняя оценка с учётом ошибок и зацикливаний"><b>${fmtBm(m.priority_score, 2)}</b></td>
+  </tr>`).join('') + '</tbody></table></div>';
+}
+
 function renderBenchUsage(usage) {
   if (!usage.length) {
     $('bmUsage').innerHTML = '<div class="empty">Пока нет ни одной генерации.</div>';
@@ -1575,6 +1811,7 @@ async function loadBench() {
     }
     renderBenchModels();
     renderBenchHistory(data.runs || []);
+    renderBenchPriority(data.models_priority || []);
     renderBenchUsage(data.usage || []);
     if (data.running) {
       bm.wasRunning = true;
@@ -1626,11 +1863,15 @@ function benchResultCard(r, runId) {
       : r.status === 'error'
         ? '<span class="tag tag-r">ошибка</span>'
         : '<span class="tag">в очереди</span>';
-  const stars = can('models')
+  const canRate = can('models');
+  const stars = canRate
     ? [1, 2, 3, 4, 5].map((n) =>
-      `<button class="star ${n <= r.rating ? 'on' : ''}" title="${n} из 5" onclick="rateBench(${r.id}, ${n}, ${runId})">★</button>`).join('')
+      `<button class="star ${n <= r.rating ? 'on' : ''}" title="${n} из 5" onclick="rateBench(${r.id}, ${n}, ${runId})" ${r.status === 'running' ? 'disabled' : ''}>★</button>`).join('')
       + (r.rating ? `<button class="b b-sm" style="margin-left:6px" onclick="rateBench(${r.id}, 0, ${runId})">Сбросить</button>` : '')
     : `<span class="bm-static-stars">${'★'.repeat(r.rating || 0)}${'☆'.repeat(5 - (r.rating || 0))}</span>`;
+  const regenBtn = canRate
+    ? `<button class="b b-sm" onclick="regenBench(${r.id}, ${runId})" ${r.status === 'running' ? 'disabled' : ''}>${r.status === 'running' ? 'Генерируется…' : 'Перегенерировать'}</button>`
+    : '';
   const answer = r.status === 'ok'
     ? `<div class="bm-answer md output">${mdToHtml(r.answer) || '<span class="muted">Пустой ответ.</span>'}</div>`
     : r.status === 'error'
@@ -1639,7 +1880,9 @@ function benchResultCard(r, runId) {
   return `<div class="bm-card">
     <div class="bm-card-h">
       <div><b>${esc(r.model_name)}</b><div class="muted mono">${esc(r.model_id)}</div></div>
-      ${status}
+      <div style="display:flex;gap:4px;flex-wrap:wrap;justify-content:flex-end">
+        ${status}${r.regenerations ? `<span class="tag tag-a" title="Ответ перегенерирован">повтор ×${r.regenerations}</span>` : ''}
+      </div>
     </div>
     <div class="bm-metrics">
       <span title="Скорость генерации">${r.tokens_per_sec ? fmtBm(r.tokens_per_sec) + ' ток/с' : '—'}</span>
@@ -1648,11 +1891,11 @@ function benchResultCard(r, runId) {
       ${r.loop_detected ? '<span class="tag tag-w">зацикливание</span>' : ''}
     </div>
     ${answer}
-    <div class="bm-rating"><span class="muted">Оценка:</span> ${stars}</div>
+    <div class="bm-rating"><span class="muted">Оценка:</span> ${stars}<span style="margin-left:auto">${regenBtn}</span></div>
   </div>`;
 }
 
-function renderBenchDetail(run, results) {
+function renderBenchDetail(run, results, scroll = true) {
   $('bmDetailPanel').style.display = '';
   $('bmDetailTitle').textContent = `Запуск #${run.id}: ${run.title}`;
   const params = (() => {
@@ -1671,22 +1914,58 @@ function renderBenchDetail(run, results) {
       ${run.example_answer ? `<div class="muted" style="margin-top:8px">Пример ответа</div><pre class="code">${esc(run.example_answer)}</pre>` : ''}
     </details>
     <div class="bm-grid">${results.map((r) => benchResultCard(r, run.id)).join('')}</div>`;
-  $('bmDetailPanel').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  if (scroll) $('bmDetailPanel').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+
+let benchDetailTimer = null;
+
+function scheduleBenchDetailPoll(runId, delay = 1200) {
+  clearTimeout(benchDetailTimer);
+  benchDetailTimer = setTimeout(async () => {
+    try {
+      const d = await api('/api/v1/benchmarks/' + runId);
+      const results = d.results || [];
+      const running = results.some((x) => x.status === 'running');
+      if (bm.detailRun === runId) renderBenchDetail(d.run, results, false);
+      if (running) scheduleBenchDetailPoll(runId, 1500);
+      else loadBench();
+    } catch {
+      scheduleBenchDetailPoll(runId, 3000);
+    }
+  }, delay);
 }
 
 async function openBench(id) {
   try {
     const d = await api('/api/v1/benchmarks/' + id);
     bm.detailRun = d.run.id;
-    renderBenchDetail(d.run, d.results || []);
+    const results = d.results || [];
+    renderBenchDetail(d.run, results);
+    if (results.some((x) => x.status === 'running')) scheduleBenchDetailPoll(id, 1200);
   } catch (e) {
     toast('Ошибка: ' + e.message, 'err');
   }
 }
 
 function closeBenchDetail() {
+  clearTimeout(benchDetailTimer);
   bm.detailRun = null;
   $('bmDetailPanel').style.display = 'none';
+}
+
+async function regenBench(resultId, runId) {
+  try {
+    await api(`/api/v1/benchmarks/results/${resultId}/regenerate`, { method: 'POST' });
+    toast('Повторная генерация запущена', 'ok');
+    const d = await api('/api/v1/benchmarks/' + runId);
+    if (bm.detailRun === runId) {
+      renderBenchDetail(d.run, d.results || [], false);
+      scheduleBenchDetailPoll(runId, 1200);
+    }
+    loadBench();
+  } catch (e) {
+    toast('Ошибка: ' + e.message, 'err');
+  }
 }
 
 async function rateBench(resultId, rating, runId) {
@@ -1891,7 +2170,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     if (e.target === $('mProfile')) closeProfile();
   });
 
-  ['mUser', 'mPass', 'mSetup', 'mPartials', 'mColumns'].forEach((id) => {
+  ['mUser', 'mPass', 'mSetup', 'mPartials', 'mColumns', 'mNewStudent'].forEach((id) => {
     $(id).addEventListener('click', (e) => { if (e.target === $(id)) $(id).classList.remove('on'); });
   });
   $('mStopDownload').addEventListener('click', (e) => {
@@ -2094,7 +2373,7 @@ function renderSetup() {
 const PERM_LABELS = {
   view: 'Просмотр данных',
   analyze: 'Запросы к ИИ',
-  import: 'Импорт таблиц',
+  import: 'Ученики, оценки, записи и импорт',
   export: 'Скачивание таблиц и фото',
   models: 'Модели, движок, параметры',
   users: 'Управление пользователями',

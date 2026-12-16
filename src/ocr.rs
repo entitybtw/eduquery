@@ -570,7 +570,7 @@ pub fn parse_fields(text: &str) -> OcrFields {
     let lower = cleaned.to_lowercase().replace('ё', "е");
     let (doc_type, category) = detect_doc_type(&lower);
     let title = detect_title(&cleaned, &doc_type);
-    let student_name = extract_person_name(&cleaned);
+    let student_name = normalize_person_name_to_nominative(&extract_person_name(&cleaned));
     let school = extract_school(&cleaned);
     let group_name = detect_group(&cleaned);
     let level = detect_level(&lower);
@@ -607,6 +607,371 @@ struct StudentMatch {
 
 fn token_set(s: &str) -> HashSet<String> {
     norm_compare(s).split_whitespace().map(|x| x.to_string()).collect()
+}
+
+// ─────────────────────────────── ФИО: падежи и род ───────────────────────────────
+
+/// Частые русские имена в именительном падеже (в нижнем регистре, ё → е).
+/// Нужны, чтобы понимать род и возвращать ФИО из документа в именительный падеж:
+/// «Виктории Вересаевой» → «Виктория Вересаева», «Иванову Ивану» → «Иванов Иван».
+const FEMALE_NAMES: &[&str] = &[
+    "александра", "алена", "алина", "алиса", "алла", "анастасия", "ангелина", "анна",
+    "антонина", "арина", "валентина", "валерия", "варвара", "вера", "вероника",
+    "виктория", "галина", "дарья", "диана", "евангелина", "евгения", "екатерина",
+    "елена", "елизавета", "жанна", "злата", "зоя", "инна", "ирина", "карина",
+    "кира", "клавдия", "кристина", "ксения", "лада", "лариса", "леся", "лидия",
+    "лилия", "любовь", "людмила", "маргарита", "марина", "мария", "марина", "милана",
+    "мирослава", "надежда", "наталья", "наталия", "нелли", "нина", "оксана", "олеся",
+    "ольга", "полина", "раиса", "регина", "роза", "сабина", "светлана", "снежана",
+    "софия", "софья", "станислава", "стефания", "таисия", "тамара", "татьяна",
+    "ульяна", "фаина", "эвелина", "элина", "эльвира", "эмилия", "юлиана", "юлия",
+    "яна", "ясмина",
+];
+
+const MALE_NAMES: &[&str] = &[
+    "александр", "алексей", "анатолий", "андрей", "антон", "аркадий", "арсений",
+    "артем", "артур", "богдан", "борис", "вадим", "валентин", "валерий", "василий",
+    "виктор", "виталий", "владимир", "владислав", "всеволод", "вячеслав", "гавриил",
+    "геннадий", "георгий", "герман", "глеб", "григорий", "даниил", "данил", "данила",
+    "денис", "дмитрий", "евгений", "егор", "ефим", "захар", "иван", "игнат", "игорь",
+    "илья", "иннокентий", "кирилл", "константин", "лев", "леонид", "макар", "максим",
+    "марк", "матвей", "михаил", "никита", "николай", "олег", "павел", "петр", "платон",
+    "прохор", "роман", "ростислав", "руслан", "савелий", "семен", "сергей", "станислав",
+    "степан", "тамерлан", "тимофей", "тимур", "федор", "филипп", "эдуард", "эльдар",
+    "эмиль", "юрий", "ярослав", "саша", "дима", "ваня", "петя", "миша", "андрей",
+];
+
+fn in_name_list(token_lower: &str, list: &[&str]) -> bool {
+    list.iter().any(|x| *x == token_lower)
+}
+
+fn drop_last_chars(s: &str, n: usize) -> String {
+    let count = s.chars().count();
+    s.chars().take(count.saturating_sub(n)).collect()
+}
+
+fn map_last_chars(orig: &str, lower: &str, suffix: &str, replacement: &str) -> Option<String> {
+    if !lower.ends_with(suffix) {
+        return None;
+    }
+    let stem = drop_last_chars(orig, suffix.chars().count());
+    let mut out = format!("{stem}{replacement}");
+    if orig.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
+        if let Some(first) = out.chars().next() {
+            let upper: String = first.to_uppercase().collect();
+            out = format!("{upper}{}", out.chars().skip(1).collect::<String>());
+        }
+    }
+    Some(out)
+}
+
+fn capitalize_like(orig: &str, mapped: &str) -> String {
+    let mut out = mapped.to_string();
+    if orig.chars().next().map(|c| c.is_uppercase()).unwrap_or(false) {
+        if let Some(first) = out.chars().next() {
+            let upper: String = first.to_uppercase().collect();
+            out = format!("{upper}{}", out.chars().skip(1).collect::<String>());
+        }
+    }
+    out
+}
+
+/// Попробовать вернуть имя из падежной формы в именительный по словарю частых имён.
+fn guess_known_name(orig: &str, lower: &str) -> Option<(String, bool)> {
+    let direct_f = in_name_list(lower, FEMALE_NAMES);
+    let direct_m = in_name_list(lower, MALE_NAMES);
+    if direct_f != direct_m {
+        return Some((orig.to_string(), direct_f));
+    }
+    if direct_f && direct_m {
+        // Неоднозначное имя (например, Саша) — пусть род определит другой токен.
+        return None;
+    }
+    // Женские имена на -ия (-ии, -ию, -ией) и на -ья (-ье, -ью, -ьей).
+    for (suf, repl) in [("ией", "ия"), ("ии", "ия"), ("ию", "ия")] {
+        if lower.ends_with(suf) {
+            let cand = format!("{}{}", drop_last_chars(lower, suf.chars().count()), repl);
+            if in_name_list(&cand, FEMALE_NAMES) && !in_name_list(&cand, MALE_NAMES) {
+                if let Some(out) = map_last_chars(orig, lower, suf, repl) {
+                    return Some((out, true));
+                }
+            }
+        }
+    }
+    for (suf, repl) in [("ьей", "ья"), ("ьею", "ья"), ("ье", "ья"), ("ью", "ья")] {
+        if lower.ends_with(suf) {
+            let cand = format!("{}{}", drop_last_chars(lower, suf.chars().count()), repl);
+            if in_name_list(&cand, FEMALE_NAMES) {
+                if let Some(out) = map_last_chars(orig, lower, suf, repl) {
+                    return Some((out, true));
+                }
+            }
+        }
+    }
+    // Обычные окончания косвенных падежей: проверяем основы на списки имён.
+    for suf in ["ою", "ой", "ы", "е", "у", "ей", "ею", "и", "ом", "а", "я", "ю", "ем"] {
+        if !lower.ends_with(suf) {
+            continue;
+        }
+        let stem = drop_last_chars(orig, suf.chars().count());
+        let stem_lower = drop_last_chars(lower, suf.chars().count());
+        // Мужские: основа как есть, + й, + ь, + а, + я.
+        for cand_lower in [
+            stem_lower.clone(),
+            format!("{stem_lower}й"),
+            format!("{stem_lower}ь"),
+            format!("{stem_lower}а"),
+            format!("{stem_lower}я"),
+        ] {
+            if in_name_list(&cand_lower, MALE_NAMES) && !in_name_list(&cand_lower, FEMALE_NAMES) {
+                let repl = cand_lower.strip_prefix(&stem_lower).unwrap_or("");
+                let mapped = format!("{}{}", stem, repl);
+                return Some((capitalize_like(orig, &mapped), false));
+            }
+        }
+        // Женские: основа + а / я.
+        for cand_lower in [format!("{stem_lower}а"), format!("{stem_lower}я")] {
+            if in_name_list(&cand_lower, FEMALE_NAMES) && !in_name_list(&cand_lower, MALE_NAMES) {
+                let repl = cand_lower.strip_prefix(&stem_lower).unwrap_or("");
+                let mapped = format!("{}{}", stem, repl);
+                return Some((capitalize_like(orig, &mapped), true));
+            }
+        }
+    }
+    None
+}
+
+fn is_female_patronymic(lower: &str) -> bool {
+    ["овна", "евна", "ична", "инична", "овне", "евне", "ичне", "овну", "евну",
+     "ичну", "овной", "евной", "ичной", "овною", "евною", "ичною"]
+        .iter()
+        .any(|s| lower.ends_with(s))
+}
+
+fn is_male_patronymic(lower: &str) -> bool {
+    ["ович", "евич", "ич", "овича", "евича", "ича", "овичу", "евичу", "ичу",
+     "овичем", "евичем", "ичем", "овиче", "евиче", "иче"]
+        .iter()
+        .any(|s| lower.ends_with(s))
+}
+
+fn normalize_patronymic(orig: &str, lower: &str) -> Option<(String, bool)> {
+    let female_rules = [
+        ("овною", "овна"), ("овной", "овна"), ("овне", "овна"), ("овну", "овна"),
+        ("евною", "евна"), ("евной", "евна"), ("евне", "евна"), ("евну", "евна"),
+        ("ичною", "ична"), ("ичной", "ична"), ("ичне", "ична"), ("ичну", "ична"),
+        ("иничной", "инична"), ("инична", "инична"),
+    ];
+    for (suf, repl) in female_rules {
+        if lower.ends_with(suf) && !lower.ends_with(repl) {
+            if let Some(out) = map_last_chars(orig, lower, suf, repl) {
+                return Some((out, true));
+            }
+        }
+    }
+    if is_female_patronymic(lower) {
+        return Some((orig.to_string(), true));
+    }
+    let male_rules = [
+        ("овичем", "ович"), ("овичу", "ович"), ("овича", "ович"), ("овиче", "ович"),
+        ("евичем", "евич"), ("евичу", "евич"), ("евича", "евич"), ("евиче", "евич"),
+        ("ичем", "ич"), ("ичу", "ич"), ("ича", "ич"), ("иче", "ич"),
+    ];
+    for (suf, repl) in male_rules {
+        if lower.ends_with(suf) && !lower.ends_with(repl) {
+            if let Some(out) = map_last_chars(orig, lower, suf, repl) {
+                return Some((out, false));
+            }
+        }
+    }
+    if is_male_patronymic(lower) {
+        return Some((orig.to_string(), false));
+    }
+    None
+}
+
+fn surname_gender_clue(lower: &str) -> Option<bool> {
+    if ["овой", "евой", "иной", "ыной", "ою", "ая", "яя", "ская", "цкая",
+        "ова", "ева", "ина", "ына"].iter().any(|s| lower.ends_with(s))
+    {
+        return Some(true);
+    }
+    if ["ову", "еву", "ину", "ыну", "овым", "евым", "иным", "ыным",
+        "ского", "скому", "ским", "ском", "ого", "ому", "ым"]
+        .iter()
+        .any(|s| lower.ends_with(s))
+    {
+        return Some(false);
+    }
+    None
+}
+
+/// Фамилия в именительном падеже с учётом рода.
+fn normalize_surname(orig: &str, lower: &str, female: Option<bool>) -> String {
+    if orig.chars().count() <= 2 || orig.contains('.') {
+        return orig.to_string();
+    }
+    let fem = female.unwrap_or_else(|| surname_gender_clue(lower).unwrap_or(false));
+    if fem {
+        for (suf, repl) in [("ою", "а"), ("ую", "ая"), ("юю", "яя")] {
+            if lower.ends_with(suf) {
+                if let Some(out) = map_last_chars(orig, lower, suf, repl) {
+                    return out;
+                }
+            }
+        }
+        if lower.ends_with("ой") {
+            let stem_lower = drop_last_chars(lower, 2);
+            let stem = drop_last_chars(orig, 2);
+            let repl = if stem_lower.ends_with("ов")
+                || stem_lower.ends_with("ев")
+                || stem_lower.ends_with("ин")
+                || stem_lower.ends_with("ын")
+            {
+                "а"
+            } else {
+                "ая"
+            };
+            return capitalize_like(orig, &format!("{stem}{repl}"));
+        }
+        if lower.ends_with("ей") {
+            let stem = drop_last_chars(orig, 2);
+            return capitalize_like(orig, &format!("{stem}яя"));
+        }
+        return orig.to_string();
+    }
+    // Мужские фамилии: прилагательные (-ский) и -ов/-ев/-ин/-ын.
+    for (suf, repl) in [
+        ("ского", "ский"), ("скому", "ский"), ("ским", "ский"), ("ском", "ский"),
+    ] {
+        if lower.ends_with(suf) {
+            if let Some(out) = map_last_chars(orig, lower, suf, repl) {
+                return out;
+            }
+        }
+    }
+    for suf in ["ым", "ом", "у", "а", "е"] {
+        if lower.ends_with(suf) {
+            let cand_lower = drop_last_chars(lower, suf.chars().count());
+            if ["ов", "ев", "ин", "ын"].iter().any(|e| cand_lower.ends_with(e)) {
+                let cand = drop_last_chars(orig, suf.chars().count());
+                return capitalize_like(orig, &cand);
+            }
+        }
+    }
+    // Мягкий знак в мужских фамилиях: «Гоголю» → «Гоголь».
+    if lower.ends_with('ю') || lower.ends_with('я') || lower.ends_with("ем") || lower.ends_with('е') {
+        let suf_len = if lower.ends_with("ем") { 2 } else { 1 };
+        let stem = drop_last_chars(orig, suf_len);
+        if stem.chars().last().map(|c| c.is_alphabetic()).unwrap_or(false) {
+            // Не трогаем уже известные окончания -ов/-ев/-ин.
+            let cand_lower = drop_last_chars(lower, suf_len);
+            if !["ов", "ев", "ин", "ын"].iter().any(|e| cand_lower.ends_with(e)) {
+                return capitalize_like(orig, &format!("{stem}ь"));
+            }
+        }
+    }
+    orig.to_string()
+}
+
+/// Привести ФИО из косвенного падежа в именительный, понимая род:
+/// «Виктории Вересаевой» → «Виктория Вересаева», «Иванову Ивану» → «Иванов Иван».
+pub fn normalize_person_name_to_nominative(name: &str) -> String {
+    let raw_tokens: Vec<String> = name
+        .split_whitespace()
+        .map(|w| w.trim_matches(|c: char| matches!(c, ',' | ';' | ':' | '!' | '?' | '«' | '»' | '"' | '(' | ')')).to_string())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if raw_tokens.is_empty() {
+        return String::new();
+    }
+    // Определяем род по отчеству/имени, затем по окончанию фамилии.
+    let mut gender: Option<bool> = None; // true — женский
+    for tok in &raw_tokens {
+        let lower = tok.to_lowercase().replace('ё', "е");
+        if let Some((_, female)) = normalize_patronymic(tok, &lower) {
+            gender = Some(female);
+            break;
+        }
+        if let Some((_, female)) = guess_known_name(tok, &lower) {
+            gender = Some(female);
+            break;
+        }
+    }
+    if gender.is_none() {
+        for tok in &raw_tokens {
+            let lower = tok.to_lowercase().replace('ё', "е");
+            if let Some(female) = surname_gender_clue(&lower) {
+                gender = Some(female);
+                break;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(raw_tokens.len());
+    for tok in &raw_tokens {
+        if tok.chars().count() <= 2 || tok.contains('.') {
+            out.push(tok.clone());
+            continue;
+        }
+        let lower = tok.to_lowercase().replace('ё', "е");
+        if let Some((p, _)) = normalize_patronymic(tok, &lower) {
+            out.push(p);
+            continue;
+        }
+        if let Some((n, female)) = guess_known_name(tok, &lower) {
+            if gender.is_none() || gender == Some(female) {
+                out.push(n);
+                continue;
+            }
+        }
+        if tok.contains('-') {
+            let parts: Vec<String> = tok
+                .split('-')
+                .map(|p| {
+                    let pl = p.to_lowercase().replace('ё', "е");
+                    normalize_surname(p, &pl, gender)
+                })
+                .collect();
+            out.push(parts.join("-"));
+        } else {
+            out.push(normalize_surname(tok, &lower, gender));
+        }
+    }
+    out.join(" ")
+}
+
+/// Заменить в тексте вердикта падежные формы ФИО на именительные, если модель
+/// написала их в косвенном падеже (например, «Виктории Вересаевой»).
+fn normalize_name_mentions(text: &str, raw_name: &str, nominative: &str) -> String {
+    let raw_tokens: Vec<String> = raw_name.split_whitespace().map(|s| s.to_lowercase()).collect();
+    let norm_tokens: Vec<String> = nominative.split_whitespace().map(|s| s.to_string()).collect();
+    if raw_tokens.len() != norm_tokens.len() || raw_tokens.join(" ") == norm_tokens.join(" ").to_lowercase() {
+        return text.to_string();
+    }
+    let mut out = Vec::new();
+    for chunk in text.split_inclusive(char::is_whitespace) {
+        let (word, tail) = chunk.split_at(
+            chunk
+                .find(|c: char| !c.is_alphabetic() && c != '-')
+                .unwrap_or(chunk.len()),
+        );
+        let low = word.to_lowercase().replace('ё', "е");
+        let mut replaced = None;
+        for (r, n) in raw_tokens.iter().zip(norm_tokens.iter()) {
+            if low == *r {
+                replaced = Some(capitalize_like(word, n));
+                break;
+            }
+        }
+        match replaced {
+            Some(w) => {
+                out.push(w);
+                out.push(tail.to_string());
+            }
+            None => out.push(chunk.to_string()),
+        }
+    }
+    out.concat()
 }
 
 /// Сравнение частей ФИО с учётом падежных окончаний: «Нестеровой» ~ «Нестерова»,
@@ -1014,7 +1379,11 @@ pub async fn parse_handler(
 pub struct ApplyReq {
     #[serde(default)]
     pub scan_id: Option<i64>,
-    pub student_id: i64,
+    #[serde(default)]
+    pub student_id: Option<i64>,
+    /// Если ученика ещё нет в базе — создать его и сразу привязать документ.
+    #[serde(default)]
+    pub new_student: Option<students::NewStudent>,
     #[serde(default)]
     pub fields: OcrFields,
     #[serde(default)]
@@ -1182,19 +1551,6 @@ pub async fn apply_handler(
         return err("скан не найден", StatusCode::NOT_FOUND);
     }
 
-    let existing_student: Option<String> = match state
-        .db
-        .conn()
-        .query_row("SELECT full_name FROM students WHERE id = ?1", params![req.student_id], |r| r.get(0))
-        .optional()
-    {
-        Ok(v) => v,
-        Err(e) => return err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
-    };
-    let Some(student_name) = existing_student else {
-        return err("ученик не найден", StatusCode::NOT_FOUND);
-    };
-
     // Упрощённый сценарий: интерфейс передаёт только scan_id и student_id,
     // а поля и сводку берём из распознавания, сохранённого у скана.
     let mut fields = req.fields.clone();
@@ -1210,6 +1566,62 @@ pub async fn apply_handler(
             }
         }
     }
+    if !fields.student_name.trim().is_empty() {
+        fields.student_name = normalize_person_name_to_nominative(&fields.student_name);
+    }
+    if fields.summary.trim().is_empty() {
+        fields.summary = fallback_summary(&fields);
+    }
+    fields.summary = summary_with_student(&fields.summary, &fields.student_name);
+
+    // Существующий ученик или создание нового из полей документа.
+    let mut created_student = false;
+    let (student_id, student_name): (i64, String) = if let Some(mut new_student) = req.new_student.clone() {
+        if new_student.full_name.trim().is_empty() {
+            new_student.full_name = fields.student_name.clone();
+        }
+        if new_student.group_name.trim().is_empty() {
+            new_student.group_name = fields.group_name.clone();
+        }
+        if new_student.school.trim().is_empty() {
+            new_student.school = fields.school.clone();
+        }
+        new_student.full_name = normalize_person_name_to_nominative(&new_student.full_name);
+        if new_student.full_name.trim().is_empty() {
+            return err("укажите ФИО нового ученика", StatusCode::BAD_REQUEST);
+        }
+        fields.student_name = new_student.full_name.clone();
+        if !new_student.group_name.trim().is_empty() {
+            fields.group_name = new_student.group_name.trim().to_string();
+        }
+        if !new_student.school.trim().is_empty() {
+            fields.school = new_student.school.trim().to_string();
+        }
+        match students::create_student(&state.db, &new_student) {
+            Ok(id) => {
+                created_student = true;
+                (id, new_student.full_name.trim().to_string())
+            }
+            Err(e) => return err(format!("не удалось создать ученика: {e}"), StatusCode::BAD_REQUEST),
+        }
+    } else {
+        let Some(sid) = req.student_id else {
+            return err("не выбран ученик", StatusCode::BAD_REQUEST);
+        };
+        let existing_student: Option<String> = match state
+            .db
+            .conn()
+            .query_row("SELECT full_name FROM students WHERE id = ?1", params![sid], |r| r.get(0))
+            .optional()
+        {
+            Ok(v) => v,
+            Err(e) => return err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
+        };
+        match existing_student {
+            Some(name) => (sid, name),
+            None => return err("ученик не найден", StatusCode::NOT_FOUND),
+        }
+    };
 
     let scan_meta = scan
         .as_ref()
@@ -1217,7 +1629,7 @@ pub async fn apply_handler(
     let activity_id = match apply_scan_to_portfolio(
         &state,
         req.scan_id,
-        req.student_id,
+        student_id,
         &student_name,
         &fields,
         req.update_school,
@@ -1233,9 +1645,10 @@ pub async fn apply_handler(
     Json(json!({
         "status": "ok",
         "activity_id": activity_id,
-        "student_id": req.student_id,
+        "student_id": student_id,
         "student_name": student_name,
         "summary": fields.summary,
+        "created_student": created_student,
     }))
     .into_response()
 }
@@ -1244,17 +1657,17 @@ pub async fn apply_handler(
 
 const OCR_SYSTEM_PROMPT: &str = "\
 Ты распознаёшь грамоты, дипломы, сертификаты, благодарности и другие документы об успехах ученика \
-и делаешь краткую сводку документа для портфолио ученика. \
+и составляешь подробный вердикт по документу для портфолио ученика. \
 Если передано изображение — анализируй само изображение целиком: расположение и порядок текстовых блоков, заголовки, рамки, шрифты, логотипы, эмблемы, гербы, печати, штампы, подписи и даты. \
 Определяй тип документа и организацию/школу в том числе по логотипу, эмблеме и печатям, а не только по отдельным словам. \
 Если передан только текст OCR — он может быть частичным и с ошибками; восстанови документ по смыслу. \
 Отвечай ТОЛЬКО одним JSON-объектом без пояснений и без markdown. \
 Ключи JSON: recognized_text, summary, doc_type, title, student_name, school, group_name, level, result, subject, date, comment, category. \
 recognized_text — полный распознанный текст документа в логическом порядке, как он написан на изображении. \
-summary — главное поле: связная сводка документа на 1–3 предложения простыми словами. Напиши, что это за документ, кому он выдан (обязательно назови ФИО ученика, если оно есть в документе), за что или в честь чего, какой результат или место и когда, если это есть в документе. Не перечисляй поля списком и не повторяй канцелярские шаблоны вроде «Награждается…» или «Настоящая грамота…». \
+summary — главное поле: подробный связный вердикт по документу на 3–5 предложений простыми словами. Напиши: что это за документ и какая организация/школа его выдала (если это есть в документе); кому он выдан — обязательно назови ФИО ученика в именительном падеже, а также класс/группу и школу, если они есть; за что или в честь чего выдан документ, название события/конкурса/олимпиады/курса; какой результат, место, награда, предмет или уровень указаны; когда выдан документ, если указана дата. Пиши развёрнуто и конкретно, не перечисляй поля списком и не повторяй канцелярские шаблоны вроде «Награждается…» или «Настоящая грамота…». \
 doc_type — вид документа: Грамота, Диплом, Благодарность, Сертификат, Медаль или Достижение; category — то же или более точный вид (например «Похвальная грамота»). \
 title — короткое название события, конкурса, олимпиады, курса или номинации (например «Онлайн-курс „Интернет-маркетинг 2.0“» или «Школьная олимпиада по математике»). Не пиши в title просто «Грамота», «Награждается» или обрывок фразы. \
-student_name — ФИО ученика в именительном падеже (например, если в документе «Нестеровой Татьяне» — «Нестерова Татьяна»), только имя без подписей и должностей. \
+student_name — ФИО ученика строго в именительном падеже и с правильным родом. Понимай косвенные падежи и женские/мужские формы: если в документе «Виктории Вересаевой» или «Виктории Вересаевой вручается…», пиши «Виктория Вересаева»; «Иванову Ивану» → «Иванов Иван»; «Нестеровой Татьяне» → «Нестерова Татьяна». Женские фамилии на -ова/-ева/-ина, мужские на -ов/-ев/-ин. Только имя без подписей и должностей. \
 result — результат или награда: «1 место», «победитель», «призёр», «лауреат» и т. п., если указано. \
 subject — предмет или тема, если указаны. \
 level — один из вариантов: Школьный, Муниципальный, Региональный, Всероссийский, Международный или пустая строка. \
@@ -1263,7 +1676,7 @@ date — дата документа в формате ГГГГ-ММ-ДД, ес�
 
 fn build_ocr_extract_prompt(text: &str) -> String {
     format!(
-        "OCR-текст документа (частичный, может содержать ошибки и пропуски):\n---\n{}\n---\n\nВосстанови документ по смыслу и верни JSON со всеми ключами из системной инструкции: в summary — короткую связную сводку документа, в title — название события/конкурса/курса, в recognized_text — полный исправленный текст документа.",
+        "OCR-текст документа (частичный, может содержать ошибки и пропуски):\n---\n{}\n---\n\nВосстанови документ по смыслу и верни JSON со всеми ключами из системной инструкции: в summary — подробный связный вердикт на 3–5 предложений, в title — название события/конкурса/курса, в recognized_text — полный исправленный текст документа.",
         text.chars().take(8000).collect::<String>()
     )
 }
@@ -1273,7 +1686,7 @@ fn build_ocr_vision_prompt() -> String {
         "На изображении — документ ученика (грамота, диплом, сертификат, благодарность или другой). \
 Самостоятельно прочитай изображение: определи расположение и порядок блоков, заголовки, логотип/эмблему/герб, печати, штампы, подписи и даты. \
 По оформлению и логотипу пойми, какой это документ и какая организация/школа его выдала. \
-Верни JSON со всеми ключами из системной инструкции: в summary — короткую связную сводку документа, в title — название события/конкурса/курса, в recognized_text — полный текст документа в логическом порядке. \
+Верни JSON со всеми ключами из системной инструкции: в summary — подробный связный вердикт на 3–5 предложений (тип документа, организация, ФИО ученика в именительном падеже с правильным родом, класс/группа, событие, результат, предмет, уровень, дата), в title — название события/конкурса/курса, в recognized_text — полный текст документа в логическом порядке. \
 Не пересказывай документ вместо распознавания: поля должны опираться на текст и реквизиты документа.",
     )
 }
@@ -1389,7 +1802,7 @@ fn meaningful_title(title: &str, doc_type: &str) -> bool {
         && !looks_like_fragment(title)
 }
 
-/// Сводка документа по полям, если модель не вернула её текстом.
+/// Подробный вердикт по полям, если модель не вернула его текстом.
 fn fallback_summary(f: &OcrFields) -> String {
     let doc = if !f.doc_type.trim().is_empty() {
         f.doc_type.trim()
@@ -1402,25 +1815,39 @@ fn fallback_summary(f: &OcrFields) -> String {
         s.push_str(&format!(" «{}»", title));
     }
     if !f.student_name.trim().is_empty() {
-        s.push_str(&format!(" — {}", f.student_name.trim()));
+        s.push_str(&format!(" — документ ученика: {}", f.student_name.trim()));
+    } else {
+        s.push_str(" — документ об успехах ученика");
     }
-    if !f.result.trim().is_empty() {
-        s.push_str(&format!(", результат: {}", f.result.trim()));
-    }
-    if !f.subject.trim().is_empty() {
-        s.push_str(&format!(", предмет: {}", f.subject.trim()));
-    }
-    if !f.date.trim().is_empty() {
-        s.push_str(&format!(", дата: {}", f.date.trim()));
+    if !f.group_name.trim().is_empty() {
+        s.push_str(&format!(", класс/группа: {}", f.group_name.trim()));
     }
     if !f.school.trim().is_empty() {
-        s.push_str(&format!(", организация: {}", f.school.trim()));
+        s.push_str(&format!(", школа/организация: {}", f.school.trim()));
+    }
+    if !matches!(s.chars().last(), Some('.') | Some('!') | Some('?')) {
+        s.push('.');
+    }
+    let mut details: Vec<String> = Vec::new();
+    if !f.result.trim().is_empty() {
+        details.push(format!("Результат или награда: {}", f.result.trim()));
+    }
+    if !f.subject.trim().is_empty() {
+        details.push(format!("Предмет или тема: {}", f.subject.trim()));
+    }
+    if !f.level.trim().is_empty() {
+        details.push(format!("Уровень: {}", f.level.trim()));
+    }
+    if !f.date.trim().is_empty() {
+        details.push(format!("Дата документа: {}", f.date.trim()));
     }
     let comment = f.comment.trim();
     if !comment.is_empty() && !s.contains(comment) {
-        s.push_str(&format!(". {}", comment));
+        details.push(format!("Дополнительно: {comment}"));
     }
-    if !matches!(s.chars().last(), Some('.') | Some('!') | Some('?')) {
+    if !details.is_empty() {
+        s.push(' ');
+        s.push_str(&details.join(". "));
         s.push('.');
     }
     s
@@ -1533,10 +1960,12 @@ fn merge_ocr_fields(base: &OcrFields, ai: &OcrFields, used_vision: bool) -> OcrF
         base_text.to_string()
     };
     let summary = choose(&base.summary, &ai.summary);
+    let raw_student_name = choose(&base.student_name, &ai.student_name);
+    let student_name = normalize_person_name_to_nominative(&raw_student_name);
     let mut f = OcrFields {
         doc_type: choose(&base.doc_type, &ai.doc_type),
         title,
-        student_name: choose(&base.student_name, &ai.student_name),
+        student_name,
         school: choose(&base.school, &ai.school),
         group_name: choose(&base.group_name, &ai.group_name),
         level,
@@ -1554,6 +1983,7 @@ fn merge_ocr_fields(base: &OcrFields, ai: &OcrFields, used_vision: bool) -> OcrF
     if f.summary.trim().is_empty() {
         f.summary = fallback_summary(&f);
     }
+    f.summary = normalize_name_mentions(&f.summary, &raw_student_name, &f.student_name);
     f.summary = summary_with_student(&f.summary, &f.student_name);
     if f.title.trim().is_empty() {
         f.title = resolve_title(&f);
@@ -1810,7 +2240,7 @@ pub async fn analyze_handler(
 
     let mut params = server::merged_params(&state, req.params.as_ref());
     params.temperature = 0.1;
-    params.max_tokens = params.max_tokens.clamp(512, 2048);
+    params.max_tokens = params.max_tokens.clamp(1024, 3072);
     params.system_prompt = OCR_SYSTEM_PROMPT.to_string();
     params.example_input = String::new();
     params.example_answer = String::new();
@@ -2492,6 +2922,75 @@ mod tests {
         assert!(name_token_matches("нестеровой", "нестерова"));
         assert!(name_token_matches("татьяне", "татьяна"));
         assert!(!name_token_matches("иванов", "петров"));
+    }
+
+    #[test]
+    fn normalizes_declined_names_to_nominative_and_gender() {
+        assert_eq!(
+            normalize_person_name_to_nominative("Виктории Вересаевой"),
+            "Виктория Вересаева"
+        );
+        assert_eq!(
+            normalize_person_name_to_nominative("Вересаевой Виктории"),
+            "Вересаева Виктория"
+        );
+        assert_eq!(
+            normalize_person_name_to_nominative("Нестеровой Татьяне"),
+            "Нестерова Татьяна"
+        );
+        assert_eq!(
+            normalize_person_name_to_nominative("Иванову Ивану Петровичу"),
+            "Иванов Иван Петрович"
+        );
+        assert_eq!(
+            normalize_person_name_to_nominative("Иванова Ивана"),
+            "Иванов Иван"
+        );
+        assert_eq!(
+            normalize_person_name_to_nominative("Петровой Анне Сергеевне"),
+            "Петрова Анна Сергеевна"
+        );
+    }
+
+    #[test]
+    fn parse_and_merge_convert_student_name_and_verdict() {
+        let base = parse_fields(
+            "ГРАМОТА\nНаграждается Вересаевой Виктории, ученицы 7А класса\nза 1 место в школьной олимпиаде по математике\n12.05.2025",
+        );
+        assert_eq!(base.student_name, "Вересаева Виктория");
+        let (ai, ok) = parse_llm_fields(
+            r#"{"summary":"Грамота вручена Виктории Вересаевой за 1 место на школьной олимпиаде по математике.","doc_type":"Грамота","title":"Школьная олимпиада по математике","student_name":"Виктории Вересаевой","group_name":"7А","school":"Школа № 12","result":"1 место","subject":"Математика","date":"2025-05-12","recognized_text":"ГРАМОТА"}"#,
+        );
+        assert!(ok);
+        let f = merge_ocr_fields(&base, &ai, true);
+        assert_eq!(f.student_name, "Виктория Вересаева");
+        assert!(f.summary.contains("Виктория Вересаева"), "summary: {}", f.summary);
+    }
+
+    #[test]
+    fn detailed_verdict_prompt_and_fallback_include_all_facts() {
+        assert!(OCR_SYSTEM_PROMPT.contains("3–5"));
+        assert!(OCR_SYSTEM_PROMPT.contains("Виктории Вересаевой"));
+        assert!(OCR_SYSTEM_PROMPT.contains("Виктория Вересаева"));
+        let f = OcrFields {
+            doc_type: "Грамота".into(),
+            title: "Школьная олимпиада по математике".into(),
+            student_name: "Виктория Вересаева".into(),
+            group_name: "7А".into(),
+            school: "Школа № 12".into(),
+            result: "1 место".into(),
+            subject: "Математика".into(),
+            level: "Школьный".into(),
+            date: "2025-05-12".into(),
+            ..Default::default()
+        };
+        let s = fallback_summary(&f);
+        for needle in [
+            "Грамота", "Школьная олимпиада по математике", "Виктория Вересаева",
+            "7А", "Школа № 12", "1 место", "Математика", "Школьный", "2025-05-12",
+        ] {
+            assert!(s.contains(needle), "missing {needle} in {s}");
+        }
     }
 
     #[test]

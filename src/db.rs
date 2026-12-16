@@ -152,6 +152,8 @@ impl Db {
                 duration_ms       INTEGER NOT NULL DEFAULT 0,
                 loop_detected     INTEGER NOT NULL DEFAULT 0,
                 rating            INTEGER NOT NULL DEFAULT 0,
+                regenerations     INTEGER NOT NULL DEFAULT 0,
+                updated_at        TEXT NOT NULL DEFAULT '',
                 created_at        TEXT NOT NULL DEFAULT (datetime('now'))
             );
             CREATE INDEX IF NOT EXISTS idx_bench_results_run   ON benchmark_results(run_id);
@@ -317,6 +319,20 @@ impl Db {
         for (name, ddl) in [("used_vision", "INTEGER NOT NULL DEFAULT 0")] {
             if !have_results.iter().any(|c| c == name) {
                 conn.execute(&format!("ALTER TABLE ocr_model_results ADD COLUMN {name} {ddl}"), [])?;
+            }
+        }
+        drop(have_results);
+        let have_bench: Vec<String> = {
+            let mut stmt = conn.prepare("PRAGMA table_info(benchmark_results)")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        for (name, ddl) in [
+            ("regenerations", "INTEGER NOT NULL DEFAULT 0"),
+            ("updated_at", "TEXT NOT NULL DEFAULT ''"),
+        ] {
+            if !have_bench.iter().any(|c| c == name) {
+                conn.execute(&format!("ALTER TABLE benchmark_results ADD COLUMN {name} {ddl}"), [])?;
             }
         }
         Ok(())

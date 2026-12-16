@@ -20,6 +20,7 @@ use axum::{
 use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
@@ -34,17 +35,24 @@ use crate::students;
 pub struct BenchState {
     /// id запущенного бенчмарка или 0.
     running: AtomicI64,
+    /// id результата, который сейчас перегенерируется, или 0.
+    regenerating: AtomicI64,
 }
 
 impl BenchState {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             running: AtomicI64::new(0),
+            regenerating: AtomicI64::new(0),
         })
     }
 
     pub fn running_id(&self) -> i64 {
         self.running.load(Ordering::SeqCst)
+    }
+
+    pub fn regenerating_id(&self) -> i64 {
+        self.regenerating.load(Ordering::SeqCst)
     }
 }
 
@@ -83,6 +91,9 @@ pub async fn start_benchmark(
 ) -> Response {
     if state.bench.running_id() != 0 {
         return bench_err("бенчмарк уже выполняется — дождитесь окончания", StatusCode::CONFLICT);
+    }
+    if state.bench.regenerating_id() != 0 {
+        return bench_err("идёт повторная генерация ответа — дождитесь окончания", StatusCode::CONFLICT);
     }
 
     let mode = match req.mode.trim() {
@@ -314,7 +325,7 @@ async fn run_benchmark(
                     let _ = state.db.conn().execute(
                         "UPDATE benchmark_results SET status = 'ok', answer = ?1,
                             prompt_tokens = ?2, completion_tokens = ?3, tokens_per_sec = ?4,
-                            duration_ms = ?5, loop_detected = ?6
+                            duration_ms = ?5, loop_detected = ?6, updated_at = datetime('now')
                          WHERE id = ?7",
                         rusqlite::params![
                             out.text,
@@ -335,7 +346,8 @@ async fn run_benchmark(
                 record_usage_error(&state.db, &id, "benchmark", &msg);
                 if let Some(rid) = result_id {
                     let _ = state.db.conn().execute(
-                        "UPDATE benchmark_results SET status = 'error', error = ?1 WHERE id = ?2",
+                        "UPDATE benchmark_results SET status = 'error', error = ?1,
+                            updated_at = datetime('now') WHERE id = ?2",
                         rusqlite::params![msg, rid],
                     );
                 }
@@ -371,8 +383,14 @@ async fn run_benchmark(
 /// Текущий прогресс: сколько моделей готово, что выполняется сейчас.
 pub async fn bench_status(State(state): State<Arc<AppState>>) -> Response {
     let running = state.bench.running_id();
+    let regen = state.bench.regenerating_id();
     if running == 0 {
-        return Json(json!({"running": 0, "progress": null})).into_response();
+        return Json(json!({
+            "running": 0,
+            "progress": null,
+            "regenerating": if regen != 0 { json!(regen) } else { Value::Null },
+        }))
+        .into_response();
     }
     let conn = state.db.conn();
     let run: Option<(String, String, String)> = conn
@@ -383,7 +401,12 @@ pub async fn bench_status(State(state): State<Arc<AppState>>) -> Response {
         )
         .ok();
     let Some((title, mode, created_at)) = run else {
-        return Json(json!({"running": 0, "progress": null})).into_response();
+        return Json(json!({
+            "running": 0,
+            "progress": null,
+            "regenerating": if regen != 0 { json!(regen) } else { Value::Null },
+        }))
+        .into_response();
     };
     let total: i64 = conn
         .query_row(
@@ -414,12 +437,275 @@ pub async fn bench_status(State(state): State<Arc<AppState>>) -> Response {
             "title": title,
             "mode": mode,
             "created_at": created_at,
-            "total": total,
-            "done": done,
-            "current": current,
-        }
+        "total": total,
+        "done": done,
+        "current": current,
+    },
+    "regenerating": if regen != 0 { json!(regen) } else { Value::Null },
     }))
     .into_response()
+}
+
+/// Приоритет моделей по оценкам пользователей (звёзды) и надёжности.
+/// Оценки берутся из бенчмарков и распознавания документов; всё считается
+/// автоматически из уже сохранённых результатов.
+fn model_priority(state: &AppState, conn: &rusqlite::Connection) -> Vec<serde_json::Value> {
+    #[derive(Default)]
+    struct Acc {
+        model_id: String,
+        model_name: String,
+        benchmark_runs: i64,
+        benchmark_ok: i64,
+        benchmark_errors: i64,
+        benchmark_rating_sum: i64,
+        benchmark_ratings: i64,
+        benchmark_avg_tps: Option<f64>,
+        ocr_calls: i64,
+        ocr_errors: i64,
+        ocr_rating_sum: i64,
+        ocr_ratings: i64,
+        ocr_avg_tps: Option<f64>,
+        loops: i64,
+        regenerations: i64,
+        last_at: Option<String>,
+    }
+
+    let mut map: BTreeMap<String, Acc> = BTreeMap::new();
+
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT br.model_id, COALESCE(MAX(br.model_name), ''), COUNT(*),
+                COALESCE(SUM(CASE WHEN br.status = 'ok' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN br.status = 'error' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN br.rating BETWEEN 1 AND 5 THEN br.rating ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN br.rating BETWEEN 1 AND 5 THEN 1 ELSE 0 END), 0),
+                AVG(CASE WHEN br.status = 'ok' AND br.tokens_per_sec > 0 THEN br.tokens_per_sec END),
+                COALESCE(SUM(CASE WHEN br.status = 'ok' THEN br.loop_detected ELSE 0 END), 0),
+                COALESCE(SUM(br.regenerations), 0),
+                MAX(COALESCE(NULLIF(br.updated_at, ''), br.created_at))
+         FROM benchmark_results br GROUP BY br.model_id",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, Option<f64>>(7)?,
+                r.get::<_, i64>(8)?,
+                r.get::<_, i64>(9)?,
+                r.get::<_, Option<String>>(10)?,
+            ))
+        }) {
+            for row in rows.flatten() {
+                let (id, name, runs, ok, errors, sum, cnt, tps, loops, regen, last) = row;
+                let acc = map.entry(id.clone()).or_insert_with(|| Acc {
+                    model_id: id.clone(),
+                    ..Default::default()
+                });
+                if !name.is_empty() {
+                    acc.model_name = name;
+                }
+                acc.benchmark_runs = runs;
+                acc.benchmark_ok = ok;
+                acc.benchmark_errors = errors;
+                acc.benchmark_rating_sum = sum;
+                acc.benchmark_ratings = cnt;
+                acc.benchmark_avg_tps = tps;
+                acc.loops = loops;
+                acc.regenerations = regen;
+                acc.last_at = last;
+            }
+        }
+    }
+
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT model_id, COALESCE(MAX(model_name), ''), COUNT(*),
+                COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN rating BETWEEN 1 AND 5 THEN rating ELSE 0 END), 0),
+                COALESCE(SUM(CASE WHEN rating BETWEEN 1 AND 5 THEN 1 ELSE 0 END), 0),
+                AVG(CASE WHEN tokens_per_sec > 0 THEN tokens_per_sec END),
+                MAX(created_at)
+         FROM ocr_model_results GROUP BY model_id",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+                r.get::<_, i64>(5)?,
+                r.get::<_, Option<f64>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+            ))
+        }) {
+            for (id, name, calls, errors, sum, cnt, tps, last) in rows.flatten() {
+                let acc = map.entry(id.clone()).or_insert_with(|| Acc {
+                    model_id: id.clone(),
+                    ..Default::default()
+                });
+                if acc.model_name.is_empty() && !name.is_empty() {
+                    acc.model_name = name;
+                }
+                acc.ocr_calls = calls;
+                acc.ocr_errors = errors;
+                acc.ocr_rating_sum = sum;
+                acc.ocr_ratings = cnt;
+                acc.ocr_avg_tps = tps;
+                merge_last(&mut acc.last_at, last);
+            }
+        }
+    }
+
+    let installed: HashSet<String> = state
+        .store
+        .list_files()
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    for id in &installed {
+        let acc = map.entry(id.clone()).or_insert_with(|| Acc {
+            model_id: id.clone(),
+            ..Default::default()
+        });
+        if acc.model_name.is_empty() {
+            acc.model_name = crate::models::catalog_entry(id)
+                .map(|c| c.name.to_string())
+                .unwrap_or_else(|| id.clone());
+        }
+    }
+
+    struct Row {
+        model_id: String,
+        model_name: String,
+        installed: bool,
+        priority_score: f64,
+        avg_rating: Option<f64>,
+        benchmark_avg_rating: Option<f64>,
+        ocr_avg_rating: Option<f64>,
+        ratings: i64,
+        benchmark_runs: i64,
+        benchmark_ok: i64,
+        ocr_calls: i64,
+        errors: i64,
+        loops: i64,
+        regenerations: i64,
+        avg_tps: Option<f64>,
+        last_at: Option<String>,
+    }
+
+    let mut rows: Vec<Row> = map
+        .into_values()
+        .map(|a| {
+            let ratings = a.benchmark_ratings + a.ocr_ratings;
+            let rating_sum = a.benchmark_rating_sum + a.ocr_rating_sum;
+            let avg_rating = if ratings > 0 {
+                Some(rating_sum as f64 / ratings as f64)
+            } else {
+                None
+            };
+            let benchmark_avg_rating = if a.benchmark_ratings > 0 {
+                Some(a.benchmark_rating_sum as f64 / a.benchmark_ratings as f64)
+            } else {
+                None
+            };
+            let ocr_avg_rating = if a.ocr_ratings > 0 {
+                Some(a.ocr_rating_sum as f64 / a.ocr_ratings as f64)
+            } else {
+                None
+            };
+            let errors = a.benchmark_errors + a.ocr_errors;
+            let priority_score = match avg_rating {
+                Some(avg) => {
+                    let penalty = errors as f64 * 0.15 + a.loops as f64 * 0.1;
+                    ((avg - penalty).max(0.0) * 100.0).round() / 100.0
+                }
+                None => 0.0,
+            };
+            let model_name = if a.model_name.trim().is_empty() {
+                crate::models::catalog_entry(&a.model_id)
+                    .map(|c| c.name.to_string())
+                    .unwrap_or_else(|| a.model_id.clone())
+            } else {
+                a.model_name
+            };
+            Row {
+                installed: installed.contains(&a.model_id),
+                model_id: a.model_id,
+                model_name,
+                priority_score,
+                avg_rating,
+                benchmark_avg_rating,
+                ocr_avg_rating,
+                ratings,
+                benchmark_runs: a.benchmark_runs,
+                benchmark_ok: a.benchmark_ok,
+                ocr_calls: a.ocr_calls,
+                errors,
+                loops: a.loops,
+                regenerations: a.regenerations,
+                avg_tps: a.benchmark_avg_tps.or(a.ocr_avg_tps),
+                last_at: a.last_at,
+            }
+        })
+        .collect();
+
+    rows.sort_by(|a, b| {
+        b.priority_score
+            .partial_cmp(&a.priority_score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| {
+                b.avg_rating
+                    .unwrap_or(0.0)
+                    .partial_cmp(&a.avg_rating.unwrap_or(0.0))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| {
+                b.avg_tps
+                    .unwrap_or(0.0)
+                    .partial_cmp(&a.avg_tps.unwrap_or(0.0))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.model_id.cmp(&b.model_id))
+    });
+
+    rows.into_iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let rank = i + 1;
+            json!({
+                "rank": rank,
+                "recommended": rank == 1 && r.ratings > 0,
+                "model_id": r.model_id,
+                "model_name": r.model_name,
+                "installed": r.installed,
+                "priority_score": r.priority_score,
+                "avg_rating": r.avg_rating,
+                "ratings": r.ratings,
+                "benchmark_avg_rating": r.benchmark_avg_rating,
+                "ocr_avg_rating": r.ocr_avg_rating,
+                "benchmark_runs": r.benchmark_runs,
+                "benchmark_ok": r.benchmark_ok,
+                "ocr_calls": r.ocr_calls,
+                "errors": r.errors,
+                "loops": r.loops,
+                "regenerations": r.regenerations,
+                "avg_tps": r.avg_tps,
+                "last_at": r.last_at,
+            })
+        })
+        .collect()
+}
+
+fn merge_last(current: &mut Option<String>, next: Option<String>) {
+    match (current.as_ref(), next) {
+        (None, Some(n)) => *current = Some(n),
+        (Some(c), Some(n)) if n > *c => *current = Some(n),
+        _ => {}
+    }
 }
 
 /// История запусков + сводка реального использования моделей.
@@ -498,10 +784,17 @@ pub async fn list_benchmarks(State(state): State<Arc<AppState>>) -> Response {
         }
     };
 
+    let models_priority = model_priority(&state, &conn);
     Json(json!({
         "runs": runs,
         "usage": usage,
         "running": state.bench.running_id(),
+        "regenerating": if state.bench.regenerating_id() != 0 {
+            json!(state.bench.regenerating_id())
+        } else {
+            Value::Null
+        },
+        "models_priority": models_priority,
     }))
     .into_response()
 }
@@ -548,7 +841,8 @@ pub async fn get_benchmark(
     let results: Vec<serde_json::Value> = {
         let mut stmt = match conn.prepare(
             "SELECT id, model_id, model_name, status, error, answer, prompt_tokens,
-                    completion_tokens, tokens_per_sec, duration_ms, loop_detected, rating, created_at
+                    completion_tokens, tokens_per_sec, duration_ms, loop_detected, rating,
+                    created_at, regenerations, updated_at
              FROM benchmark_results WHERE run_id = ?1 ORDER BY id",
         ) {
             Ok(s) => s,
@@ -571,6 +865,8 @@ pub async fn get_benchmark(
                 "loop_detected": r.get::<_, i64>(10)?,
                 "rating": r.get::<_, i64>(11)?,
                 "created_at": r.get::<_, String>(12)?,
+                "regenerations": r.get::<_, i64>(13)?,
+                "updated_at": r.get::<_, String>(14)?,
             }))
         });
         match it {
@@ -592,15 +888,34 @@ pub struct RatingReq {
     rating: i64,
 }
 
-/// Ручная оценка ответа: 1–5, 0 — сбросить.
+/// Ручная оценка ответа: 1–5, 0 — сбросить. Оценка сразу попадает в приоритет моделей.
 pub async fn rate_result(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
     Json(req): Json<RatingReq>,
 ) -> Response {
     let rating = req.rating.clamp(0, 5);
+    let status: Option<String> = match state
+        .db
+        .conn()
+        .query_row(
+            "SELECT status FROM benchmark_results WHERE id = ?1",
+            rusqlite::params![id],
+            |r| r.get(0),
+        )
+        .optional()
+    {
+        Ok(v) => v,
+        Err(e) => return bench_err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    let Some(status) = status else {
+        return bench_err("результат не найден", StatusCode::NOT_FOUND);
+    };
+    if status == "running" {
+        return bench_err("ответ ещё генерируется — дождитесь окончания", StatusCode::CONFLICT);
+    }
     match state.db.conn().execute(
-        "UPDATE benchmark_results SET rating = ?1 WHERE id = ?2",
+        "UPDATE benchmark_results SET rating = ?1, updated_at = datetime('now') WHERE id = ?2",
         rusqlite::params![rating, id],
     ) {
         Ok(0) => bench_err("результат не найден", StatusCode::NOT_FOUND),
@@ -617,6 +932,26 @@ pub async fn delete_benchmark(
     if state.bench.running_id() == id {
         return bench_err("нельзя удалить выполняющийся бенчмарк", StatusCode::CONFLICT);
     }
+    if state.bench.regenerating_id() != 0 {
+        let regen = state.bench.regenerating_id();
+        let belongs: Option<i64> = state
+            .db
+            .conn()
+            .query_row(
+                "SELECT run_id FROM benchmark_results WHERE id = ?1",
+                rusqlite::params![regen],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if belongs == Some(id) {
+            return bench_err(
+                "нельзя удалить запуск, пока перегенерируется ответ",
+                StatusCode::CONFLICT,
+            );
+        }
+    }
     match state
         .db
         .conn()
@@ -625,6 +960,161 @@ pub async fn delete_benchmark(
         Ok(0) => bench_err("запуск не найден", StatusCode::NOT_FOUND),
         Ok(_) => Json(json!({"status": "ok"})).into_response(),
         Err(e) => bench_err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+/// Перегенерировать ответ одной модели в имеющемся запуске.
+/// Новая оценка, метрики и число повторов сохраняются в БД.
+pub async fn regenerate_result(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Response {
+    let row: Option<(i64, String, String, String, String, String, String, String, String)> = {
+        let conn = state.db.conn();
+        match conn
+            .query_row(
+                "SELECT x.run_id, x.model_id, x.model_name, x.status, r.prompt, r.system_prompt,
+                        r.example_input, r.example_answer, r.params_json
+                 FROM benchmark_results x JOIN benchmark_runs r ON r.id = x.run_id
+                 WHERE x.id = ?1",
+                rusqlite::params![id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                        r.get(6)?,
+                        r.get(7)?,
+                        r.get(8)?,
+                    ))
+                },
+            )
+            .optional()
+        {
+            Ok(v) => v,
+            Err(e) => return bench_err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    };
+    let Some((run_id, model_id, model_name, status, prompt, system, ex_in, ex_out, params_json)) = row else {
+        return bench_err("результат не найден", StatusCode::NOT_FOUND);
+    };
+    if status == "running" {
+        return bench_err("ответ уже генерируется — дождитесь окончания", StatusCode::CONFLICT);
+    }
+    if state.bench.running_id() != 0 {
+        return bench_err("бенчмарк уже выполняется — дождитесь окончания", StatusCode::CONFLICT);
+    }
+    if state.bench.regenerating_id() != 0 {
+        return bench_err("повторная генерация уже выполняется — дождитесь окончания", StatusCode::CONFLICT);
+    }
+    let path = state.store.path_for(&model_id);
+    if !path.exists() {
+        return bench_err(
+            format!("модель «{model_id}» не найдена — сначала скачайте её"),
+            StatusCode::BAD_REQUEST,
+        );
+    }
+    let params: GenParams = serde_json::from_str(&params_json).unwrap_or_else(|_| {
+        let mut p = state.engine.default_params().clone();
+        p.system_prompt = system.clone();
+        p.example_input = ex_in.clone();
+        p.example_answer = ex_out.clone();
+        p
+    });
+    let messages = compose_messages(
+        &system,
+        &ex_in,
+        &ex_out,
+        &[ChatMessage::text("user", prompt)],
+    );
+    if state
+        .bench
+        .regenerating
+        .compare_exchange(0, id, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return bench_err("повторная генерация уже выполняется", StatusCode::CONFLICT);
+    }
+    if let Err(e) = state.db.conn().execute(
+        "UPDATE benchmark_results SET status = 'running', error = '', answer = '',
+                prompt_tokens = 0, completion_tokens = 0, tokens_per_sec = 0, duration_ms = 0,
+                loop_detected = 0, rating = 0, regenerations = regenerations + 1,
+                updated_at = datetime('now')
+         WHERE id = ?1",
+        rusqlite::params![id],
+    ) {
+        state.bench.regenerating.store(0, Ordering::SeqCst);
+        return bench_err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    let state2 = state.clone();
+    tokio::spawn(async move {
+        run_regeneration(state2, id, model_id, model_name, path, messages, params).await;
+    });
+    Json(json!({"status": "started", "result_id": id, "run_id": run_id})).into_response()
+}
+
+async fn run_regeneration(
+    state: Arc<AppState>,
+    result_id: i64,
+    model_id: String,
+    model_name: String,
+    path: std::path::PathBuf,
+    messages: Vec<ChatMessage>,
+    params: GenParams,
+) {
+    struct Guard {
+        state: Arc<AppState>,
+        result_id: i64,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let conn = self.state.db.conn();
+            let _ = conn.execute(
+                "UPDATE benchmark_results SET status = 'error', error = 'прервано'
+                 WHERE id = ?1 AND status = 'running'",
+                rusqlite::params![self.result_id],
+            );
+            self.state.bench.regenerating.store(0, Ordering::SeqCst);
+        }
+    }
+    let _guard = Guard { state: state.clone(), result_id };
+
+    match state.engine.generate(&path, &messages, &params).await {
+        Ok(out) => {
+            record_usage(&state.db, &model_id, "benchmark", &out);
+            let _ = state.db.conn().execute(
+                "UPDATE benchmark_results SET status = 'ok', answer = ?1, error = '',
+                    prompt_tokens = ?2, completion_tokens = ?3, tokens_per_sec = ?4,
+                    duration_ms = ?5, loop_detected = ?6, updated_at = datetime('now')
+                 WHERE id = ?7",
+                rusqlite::params![
+                    out.text,
+                    out.prompt_tokens as i64,
+                    out.completion_tokens as i64,
+                    out.tokens_per_sec,
+                    out.duration_ms as i64,
+                    out.loop_detected as i64,
+                    result_id
+                ],
+            );
+            tracing::info!(
+                "бенчмарк: повтор результата #{result_id} {model_name} — {} ток/с",
+                out.tokens_per_sec.round()
+            );
+        }
+        Err(e) => {
+            let msg = format!("{e:#}");
+            record_usage_error(&state.db, &model_id, "benchmark", &msg);
+            let _ = state.db.conn().execute(
+                "UPDATE benchmark_results SET status = 'error', error = ?1,
+                    updated_at = datetime('now') WHERE id = ?2",
+                rusqlite::params![msg, result_id],
+            );
+            tracing::warn!("бенчмарк: повтор результата #{result_id} {model_name} — ошибка: {msg}");
+        }
     }
 }
 

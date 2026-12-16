@@ -32,9 +32,9 @@ Authorization: Bearer <token>
 |---|---|
 | `view` | обзор, ученики, статистика, чтение столбцов, истории сканов, статистики OCR и бенчмарков |
 | `analyze` | запросы к ИИ и распознавание документа моделью (`/ocr/analyze`) |
-| `import` | импорт, демо-данные, добавление записей, профиль ученика, сканирование/разбор/применение/удаление сканов и оценка результатов OCR, изменение столбцов |
+| `import` | импорт, демо-данные, создание/удаление учеников, добавление записей и оценок, профиль ученика, сканирование/разбор/применение/удаление сканов и оценка результатов OCR, изменение столбцов |
 | `export` | скачивание CSV и архива фотографий документов |
-| `models` | движок, модели, параметры, статистика использования моделей (`/usage/stats`), запуск/оценка/удаление бенчмарков |
+| `models` | движок, модели, параметры, статистика использования моделей (`/usage/stats`), запуск/оценка/перегенерация/удаление бенчмарков |
 | `users` | пользователи и запись настроек |
 
 Роль `admin` имеет все права.
@@ -43,7 +43,9 @@ Authorization: Bearer <token>
 
 ```
 GET    /api/v1/students?q=&group=&sort=
+POST   /api/v1/students                    # создать ученика (право import)
 GET    /api/v1/students/{id}
+DELETE /api/v1/students/{id}               # удалить ученика и его записи (право import)
 GET    /api/v1/students/{id}/context      # текстовый контекст для ИИ
 POST   /api/v1/students/{id}/profile      # право import
 POST   /api/v1/students/{id}/records      # право import
@@ -54,6 +56,12 @@ GET    /api/v1/stats?group=
 ```
 
 `sort`: пусто / `name` / `ratio` / `ratio_asc` / `activities` / `recent`.
+
+`POST /api/v1/students` принимает `full_name` (обязательно), `group_name`, `school`, `email`,
+`grade` (1–11), `birth_date`, `address`, `family` и необязательный `external_id`; если ID не
+указан, генерируется свободный `AUTO-…`. Ответ: `{"status":"ok","id":51,"student":{…}}`.
+`DELETE /api/v1/students/{id}` удаляет ученика вместе с активностями, анализами и значениями
+столбцов; его сканы остаются в истории без привязки к ученику.
 
 Профиль (все поля необязательны; пустая строка очищает текстовое поле):
 
@@ -180,13 +188,15 @@ POST   /api/v1/ocr/results/{id}/rating    # {"rating":1..5}, 0 — сброс (�
 расположение и порядок блоков, заголовки, логотипы/эмблемы/гербы, печати, штампы, подписи и
 даты. Иначе модели передаётся частичный текст OCR как подсказка. Системный промпт — отдельная
 инструкция извлечения JSON-полей (общий промпт анализа и few-shot не используются); помимо
-полей документа модель возвращает `summary` — связную сводку на 1–3 предложения с ФИО ученика,
-событием и результатом, а также осмысленный `title` события/конкурса/курса (общие заголовки
-«Грамота», «Награждается» и обрывки фраз отбрасываются). `temperature = 0.1`, `max_tokens` в
-диапазоне 512–2048. Поля ИИ сливаются с эвристическим разбором (для vision-модели приоритет у
-ИИ; если сводка или заголовок не заполнены, подставляются значения по полям, а при отсутствии
-ФИО ученика в сводке оно дописывается в скобках); `recognized_text` сохраняется в полях и
-тексте скана.
+полей документа модель возвращает `summary` — подробный связный вердикт на 3–5 предложений
+(тип документа, организация, ФИО ученика в именительном падеже, класс/группа, событие,
+результат, предмет, уровень, дата), а также осмысленный `title` события/конкурса/курса (общие
+заголовки «Грамота», «Награждается» и обрывки фраз отбрасываются). ФИО нормализуется в
+именительный падеж с учётом рода (`normalize_person_name_to_nominative`: «Виктории
+Вересаевой» → «Виктория Вересаева»). `temperature = 0.1`, `max_tokens` в диапазоне 1024–3072.
+Поля ИИ сливаются с эвристическим разбором (для vision-модели приоритет у ИИ; если вердикт или
+заголовок не заполнены, подставляются значения по полям, а при отсутствии ФИО ученика в
+вердикте оно дописывается в скобках); `recognized_text` сохраняется в полях и тексте скана.
 
 Ответ (вызов синхронный, с keep-alive):
 
@@ -232,9 +242,23 @@ POST   /api/v1/ocr/results/{id}/rating    # {"rating":1..5}, 0 — сброс (�
 }
 ```
 
-Для интерфейса достаточно `scan_id` и `student_id`: поля и сводка берутся из сохранённого
-распознавания скана (`fields_json`). Прежний формат с явным `fields`, `update_school`, `custom`
-и `used_result_id` тоже поддерживается:
+Для интерфейса достаточно `scan_id` и `student_id`: поля и вердикт берутся из сохранённого
+распознавания скана (`fields_json`). Если ученика нет в базе, вместо `student_id` можно передать
+`new_student` — он будет создан с нормализованным ФИО и сразу получит документ:
+
+```json
+{
+  "scan_id": 1,
+  "new_student": {
+    "full_name": "Вересаевой Виктории",
+    "group_name": "7А",
+    "school": "Школа № 12"
+  }
+}
+```
+
+Ответ в этом случае содержит `"created_student": true`. Прежний формат с явным `fields`,
+`update_school`, `custom` и `used_result_id` тоже поддерживается:
 
 ```json
 {
@@ -254,7 +278,7 @@ POST   /api/v1/ocr/results/{id}/rating    # {"rating":1..5}, 0 — сброс (�
 при наличии скана с фото, `recognized_text`, `raw_text`; при `update_school` обновляет школу
 ученика, записывает `custom` в пользовательские столбцы, помечает скан применённым и выбранный
 результат модели `used=1`. Ответ:
-`{"status":"ok","activity_id":…,"student_id":…,"student_name":"…","summary":"…"}`.
+`{"status":"ok","activity_id":…,"student_id":…,"student_name":"…","summary":"…","created_student":false}`.
 
 `/ocr/history` → `{"scans":[…]}` (последние 100): `id`, `created_at`, `original_filename`,
 `ocr_text_preview`, `fields`, `student_id`, `student_name`, `applied`, `auto_applied`,
@@ -416,7 +440,8 @@ GET    /api/v1/benchmarks
 POST   /api/v1/benchmarks
 GET    /api/v1/benchmarks/status
 GET    /api/v1/benchmarks/{id}
-POST   /api/v1/benchmarks/results/{id}/rating   {"rating":1..5}   # 0 — сброс
+POST   /api/v1/benchmarks/results/{id}/rating      {"rating":1..5}   # 0 — сброс
+POST   /api/v1/benchmarks/results/{id}/regenerate  # перегенерировать ответ (право models)
 DELETE /api/v1/benchmarks/{id}
 GET    /api/v1/benchmarks/export.csv
 ```
@@ -454,9 +479,21 @@ GET    /api/v1/benchmarks/export.csv
   "usage": [
     {"model_id":"qwen2.5-0.5b","calls":12,"prompt_tokens":5000,
      "completion_tokens":3000,"avg_tps":19.1,"loops":0,"errors":0,"last_used":"…"}
+  ],
+  "models_priority": [
+    {"rank":1,"recommended":true,"model_id":"qwen2.5-1.5b",
+     "model_name":"Qwen2.5 1.5B Instruct","installed":true,
+     "priority_score":4.9,"avg_rating":5.0,"ratings":3,
+     "benchmark_avg_rating":5.0,"ocr_avg_rating":null,
+     "benchmark_runs":6,"benchmark_ok":6,"ocr_calls":0,
+     "errors":0,"loops":0,"regenerations":1,"avg_tps":9.4,"last_at":"…"}
   ]
 }
 ```
+
+`models_priority` — автоматический рейтинг моделей по звёздам из бенчмарков и распознавания
+документов (`avg_rating`, `ratings`), с учётом ошибок, зацикливаний и повторов
+(`priority_score`); лучшая оценённая модель получает `recommended=true`.
 
 `GET /api/v1/benchmarks/status`:
 
@@ -467,7 +504,13 @@ GET    /api/v1/benchmarks/export.csv
 
 `GET /api/v1/benchmarks/{id}` добавляет `results`: `id`, `model_id`, `model_name`, `status`,
 `error`, `answer`, `prompt_tokens`, `completion_tokens`, `tokens_per_sec`, `duration_ms`,
-`loop_detected`, `rating`, `created_at`.
+`loop_detected`, `rating`, `created_at`, `regenerations`, `updated_at`.
+
+`POST /api/v1/benchmarks/results/{id}/regenerate` запускает повторную генерацию одного ответа в
+фоне (одновременно допустима одна перегенерация; во время неё ответ имеет статус `running`,
+старая оценка сбрасывается). После завершения обновляются ответ, метрики, `regenerations`,
+`updated_at`, а вызов пишется в `usage_metrics` с `source="benchmark"`. Оценка обновляет
+`rating` и сразу учитывается в `models_priority`.
 
 ## Пользователи, настройки и статистика моделей
 

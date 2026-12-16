@@ -9,13 +9,18 @@ llama.cpp running **on your own server**. Student data never leaves your machine
 - One container, no external services, no API keys.
 - **Document scanning:** take a photo from a phone or computer; a vision model reads the image
   itself — layout of blocks, headings, logos, emblems, seals and signatures — detects the document
-  type, writes a verdict, matches the student automatically and attaches the document with the
-  verdict to the student's gallery and portfolio without confirmation. OCR via `tesseract` is
-  only a partial hint and a fallback for text models.
+  type, writes a detailed verdict, understands Russian name cases and gender, matches the student
+  automatically and attaches the document with the verdict to the student's gallery and portfolio
+  without confirmation; if the student is not in the database yet, they can be created right from
+  the scan. OCR via `tesseract` is only a partial hint and a fallback for text models.
+- **Students and grades:** add or delete students from the UI, enter grades from the table or
+  student card, browse the grade journal and see the average grade calculated automatically per
+  student, subject and group.
 - **Custom table columns:** text, number, date and select fields; column templates for portfolio
   and contacts.
-- **Simple mode** and a mobile-friendly UI: large controls, comfortable forms and one switch to
-  hide advanced sections.
+- **Simple mode** and a mobile-friendly UI are on by default for everyday work: students, grades,
+  certificate scanning, official characteristic and settings; nutrition and complex sections are
+  hidden, and the header switch opens full mode.
 - **Model statistics are collected automatically:** every AI call writes metrics to
   `usage_metrics`; administrators see the summary by model, source and recent calls in Settings.
 - Journal data beyond grades: **absences with reasons, portfolio (certificates, awards, thanks),
@@ -24,15 +29,16 @@ llama.cpp running **on your own server**. Student data never leaves your machine
   details appear in the table, student card and official characteristic.
 - **Official characteristic** with a separate document prompt and a separate **few-shot example**
   field that is never mixed into the system prompt.
-- **Benchmarks:** compare installed models on one student review, characteristic or custom prompt;
-  answers side by side, speed, tokens, manual rating and CSV export.
+- **Benchmarks and model priority:** compare installed models on one student review,
+  characteristic or custom prompt; answers side by side, speed, tokens, stars, answer regeneration,
+  an automatic model ranking by ratings with a recommended model, and CSV export.
 - **Statistics** with charts: grades, absences, portfolio, behaviour, meals, group comparison and
   student rankings.
 - Multi-user: accounts in SQLite, per-user permissions and AI request limits.
 - Tables in and out: import CSV/JSON, export the table you are looking at.
 - Password login and fictional demo data included.
 
-Current version: **0.3.0**. Detailed documentation is in Russian in [`docs/README.md`](docs/README.md).
+Current version: **0.5.0**. Detailed documentation is in Russian in [`docs/README.md`](docs/README.md).
 
 ## Quick start
 
@@ -95,11 +101,11 @@ the document text manually.
 | Section | What it does |
 |---|---|
 | Overview | Summary per group, activity trends |
-| Students | Table with grades, absences, portfolio, remarks, meals, school and custom columns; student card with a document gallery; manual records; profile |
-| Scan | Camera/gallery upload, recognition by a vision model from the image itself (layout, logos, seals, signatures), OCR as a partial hint/fallback, document type detection, AI verdict and document data, automatic student match and attachment to the student's gallery and portfolio without confirmation, scan history, document and photo export |
+| Students | Table with grades, absences, portfolio, remarks, meals, school and custom columns; add/delete students; student card with grade journal and document gallery; add/delete records manually; profile |
+| Scan | Camera/gallery upload, recognition by a vision model from the image itself (layout, logos, seals, signatures), OCR as a partial hint/fallback, document type detection, detailed AI verdict and document data, Russian name case/gender understanding, automatic student match and attachment to the student's gallery and portfolio without confirmation, creating a new student from the scan, scan history, document and photo export |
 | Statistics | Charts and counters: grade distribution, grades by subject, absences by reason and month, portfolio by kind and level, praises and remarks, meals, trends, group comparison, top-10 students |
 | AI analysis | Student review, official characteristic, compare two students, group overview, free-form question |
-| Benchmarks | Compare installed models on one task: answers side by side, tokens/s, duration, loop flag, 1–5 rating, history and CSV |
+| Benchmarks | Compare installed models on one task: answers side by side, tokens/s, duration, loop flag, 1–5 stars, answer regeneration, model priority ranking with a recommended model, history and CSV |
 | Columns | Create and edit custom table columns (`text`, `number`, `date`, `select`), templates, position and table visibility |
 | Import | Upload one or several CSV/JSON tables; optionally replace all current data |
 | Export | Download the current students table, all activity records, analysis history, benchmarks, the recognised documents table (CSV) and document photos (ZIP) |
@@ -113,23 +119,28 @@ the document text manually.
   computer you can choose an image; manual text input is hidden in a collapsible block.
 - After choosing a photo the server stores the image in `data/uploads/ocr/`, optionally runs
   `tesseract` and keeps the partial OCR text and heuristic fields. It matches a student by name,
-  group and school (taking case endings into account).
+  group and school; Russian names are understood with gender and case endings:
+  «Виктории Вересаевой» → «Виктория Вересаева».
 - Then a model is called automatically: if the installed model has a projector (`mmproj`), the
   photo is sent to the vision model (the active vision model is preferred by default). The model
   analyses the image itself — layout and reading order, headings, logo/emblem, seals, stamps,
-  signatures and dates — detects the document type and issuing organisation, writes a coherent
-  verdict on the document (1–3 sentences with the student's name, event and result), determines a
-  meaningful event/contest/course title and the remaining fields, and returns fields and the full
-  recognised text. OCR text is not passed to the vision model so it reads the photo on its own.
-  Without a vision model the OCR text is used as a partial hint for a text model. The result is
-  stored in `ocr_model_results` and metrics go to `usage_metrics` with `source="ocr_scan"`.
+  signatures and dates — detects the document type and issuing organisation, writes a detailed
+  verdict on the document (3–5 sentences: document type, organisation, student's full name in the
+  nominative case, group, event, result, subject, level and date), determines a meaningful
+  event/contest/course title and the remaining fields, and returns fields and the full recognised
+  text. OCR text is not passed to the vision model so it reads the photo on its own. Without a
+  vision model the OCR text is used as a partial hint for a text model. The result is stored in
+  `ocr_model_results` and metrics go to `usage_metrics` with `source="ocr_scan"`.
 - The flow is as simple as possible: take a photo — the model identifies the student, writes a
   verdict and immediately attaches the document to the student's gallery and portfolio. There is no
   checkbox, no "check the data" step and no confirmation; no confidence threshold is required. The
   result card shows the photo, metadata tags, the **"AI verdict"**, the full document text in a
   collapsible block, the status "Document added to gallery and portfolio: <name>" and an
   "Open student" button. If no student is matched automatically, a student selector is shown —
-  choosing a student adds the document immediately without a separate button.
+  choosing a student adds the document immediately without a separate button. If the student is not
+  in the database yet, the "Student not in the database? Create a new one" form (full name, group,
+  school) creates the student with the name in the nominative case and attaches the document to
+  their gallery and portfolio immediately.
 - The portfolio record gets `details.source = "ocr"`, the verdict/summary (`comment` and
   `details.summary`), title, result, photo, recognised text and a link to the scan. The simplified
   `POST /api/v1/ocr/apply` accepts only `scan_id` and `student_id` and takes fields and summary
@@ -148,6 +159,30 @@ the document text manually.
   calls; a separate panel shows document recognition quality (calls, errors, JSON rate, speed,
   agreement with the heuristic parser, ratings).
 
+### Students and grades
+
+- The Students table has an **"Add student"** button (permission `import`): full name, group,
+  school, grade, e-mail and optional external ID. The student profile can be edited or the student
+  deleted together with their records.
+- A grade can be entered from the table ("Grade" button) or from the student card ("Add grade"):
+  the modal opens on the "Grade" type, just pick a subject and a grade 2–5. The card has a grade
+  journal with date, subject, comment and deletion; the average grade per student, subject and
+  group is recalculated automatically and shown in the table ("Avg. grade"), card, overview and
+  statistics.
+- For the official characteristic, family details are entered in the student profile as fields:
+  mother, father, siblings, upbringing/living conditions plus an optional free-text note. They are
+  stored in the card and passed to the characteristic prompt.
+
+### Model priority
+
+- Before a benchmark run, the **"Model priority by ratings"** table shows place, model, average
+  star rating, number of ratings, runs, errors, loops, regenerations, speed and priority score. The
+  best rated model is marked "recommended".
+- Stars in each answer card are saved to the database immediately; the **"Regenerate"** button
+  produces a new answer from that model for the same prompt (old rating is reset, new answer and
+  metrics are saved, the call goes to `usage_metrics`). The rating also includes document
+  recognition scores, so no technical knowledge of models is required.
+
 ### Record types
 
 | Type | Fields |
@@ -164,13 +199,22 @@ how to treat absences, portfolio levels, behaviour and meals and forbids inventi
 
 ### Simple mode and mobile UI
 
-- The **"Simple view"** switch is in the header and settings. For non-admin users simple mode is
-  enabled by default; the choice is stored in the browser.
-- Simple mode hides Benchmarks, Models, Users, advanced settings blocks and `.adv-only` panels.
-  Overview, Students, Scan, Statistics, AI analysis and basic settings remain. The Columns button
-  stays available with the `import` permission.
-- On narrow screens the header and tabs wrap/scroll, tables scroll horizontally, inputs and buttons
-  are larger, and modals take the full screen.
+- **Simple mode** is enabled by default for everyone — an ordinary user does not need to deal with
+  models, benchmarks and complex statistics. The header has a **"Full mode"** switch; the choice is
+  stored in the browser.
+- Simple mode keeps **Students**, **Scan**, **Characteristic** and **Settings**: the students table
+  is simplified (student, class, average grade, portfolio), with a compact summary above it, an
+  "Add student" button, grades and portfolio. Overview, statistics, benchmarks, models, users,
+  import/export, columns, **nutrition**, **behaviour**, absences and extra record types are hidden.
+  Full mode brings everything back.
+- The **"Characteristic"** tab in simple mode contains only the official characteristic: student
+  selector, "Profile and family", "Download .txt", "Copy text" and generation.
+- In the student profile, family details are entered in clear fields: mother, father, siblings,
+  upbringing/living conditions and an extra free-text note; they appear in the card, AI context and
+  official characteristic.
+- On narrow screens the navbar wraps into two rows: logo and buttons on top, tabs below with
+  horizontal scrolling and automatic scrolling to the active tab; the header stays sticky. Tables
+  scroll horizontally, inputs and buttons are larger, and modals take the full screen.
 
 ### Model catalog
 
@@ -199,9 +243,9 @@ are Argon2 hashes; everyone can change their own password by clicking their name
 |---|---|
 | `view` | Overview, students, cards, statistics, reading columns, scan history, benchmarks and models |
 | `analyze` | AI requests and document recognition (`/ocr/analyze`) |
-| `import` | Import, demo data, journal records, student profile, OCR scan/parse/apply/delete and rating results, editing columns |
+| `import` | Import, demo data, create/delete students, journal records and grades, student profile, OCR scan/parse/apply/delete and rating results, editing columns |
 | `export` | Download CSV and the document photo archive |
-| `models` | Engine, download/activate/delete models, generation parameters, model usage statistics, start/rate/delete benchmarks |
+| `models` | Engine, download/activate/delete models, generation parameters, model usage statistics, start/rate/regenerate/delete benchmarks |
 | `users` | Manage users and write settings |
 
 - Role **admin** has every permission; role **user** has the checked ones.
@@ -287,6 +331,8 @@ GET  /api/v1/stats?group=            data for the Statistics tab
 GET  /api/v1/engine/status           POST /api/v1/engine/install        (install: models)
 GET  /api/v1/overview | /groups
 GET  /api/v1/students                /{id}  /{id}/context
+POST /api/v1/students                create a student (permission: import)
+DELETE /api/v1/students/{id}         delete a student (permission: import)
 POST /api/v1/students/{id}/profile   edit student profile (permission: import)
 POST /api/v1/seed | /import          demo data / CSV/JSON import
 GET  /api/v1/models/catalog | /models | /models/status
@@ -295,10 +341,11 @@ DELETE /api/v1/models/{id}
 POST /api/v1/generate                free-form generation
 POST /api/v1/analyze/student | /compare | /overview | /ask | /characteristic
 GET/POST /api/v1/params              generation parameters, system prompt, few-shot example
-GET  /api/v1/benchmarks              history + real usage metrics
+GET  /api/v1/benchmarks              history, usage metrics and model priority
 POST /api/v1/benchmarks              start a comparison (permission: models)
 GET  /api/v1/benchmarks/status | /{id}
-POST /api/v1/benchmarks/results/{id}/rating
+POST /api/v1/benchmarks/results/{id}/rating       rate 1–5 (permission: models)
+POST /api/v1/benchmarks/results/{id}/regenerate   regenerate an answer (permission: models)
 DELETE /api/v1/benchmarks/{id}
 GET  /api/v1/benchmarks/export.csv   (permission: export)
 GET/POST /api/v1/columns             custom columns; GET for any auth, changes need import
@@ -308,7 +355,7 @@ GET  /api/v1/ocr/status              tesseract availability
 POST /api/v1/ocr/recognize           upload image and run OCR (permission: import)
 POST /api/v1/ocr/analyze             recognise a document with a model (permission: analyze)
 POST /api/v1/ocr/parse               parse/edit text (permission: import)
-POST /api/v1/ocr/apply               add to portfolio, save school/custom value (permission: import)
+POST /api/v1/ocr/apply               add to portfolio, create a student (new_student), save school/custom value (permission: import)
 GET  /api/v1/ocr/history             scan history
 GET  /api/v1/ocr/model-stats         per-model document recognition statistics
 GET/DELETE /api/v1/ocr/scans/{id}    scan with results; delete (permission: import)
