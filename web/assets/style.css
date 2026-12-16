@@ -1,12 +1,22 @@
-/* eduquery — оформление в стиле deploy-stack: тёмные темы, тонкие рамки, моно-шрифт для ID. */
+/* eduquery — оформление в духе entbtw: глубокий тёмный фон, скруглённые панели,
+   тонкие рамки, мягкое выделение блоков и мятный акцент по умолчанию. */
 
-:root{--accent:#7a9db8;--ag:rgba(122,157,184,.1);--ok:#6ba76b;--warn:#c4b86b;--bad:#c47a7a}
-[data-theme="dark"]{--b0:#0f0f0f;--b1:#1a1a1a;--b2:#222;--b3:#2a2a2a;--t0:#ddd;--t1:#999;--t2:#666;--br1:#2a2a2a;--br2:#333}
-[data-theme="light"]{--b0:#fafafa;--b1:#fff;--b2:#f5f5f5;--b3:#eee;--t0:#222;--t1:#666;--t2:#999;--br1:#ddd;--br2:#ccc}
-[data-theme="black"]{--b0:#000;--b1:#111;--b2:#1a1a1a;--b3:#222;--t0:#eee;--t1:#aaa;--t2:#666;--br1:#222;--br2:#2a2a2a}
+:root{
+  --accent:#aae5a4;--accent-bright:#c8f0c4;--ag:#aae5a414;
+  --ok:#94cfa6;--warn:#eccf8b;--bad:#e79191;
+  --radius:12px;--radius-sm:8px;--radius-lg:18px;--radius-pill:999px;
+  --shadow-hover:0 18px 42px -28px rgba(0,0,0,.75);
+  --b0:#08090d;--b1:#101117;--b2:#161822;--b3:#1e2130;
+  --t0:#f3f4f8;--t1:#a7aab8;--t2:#6f7284;
+  --br1:#ffffff10;--br2:#ffffff1f;
+}
+[data-theme="dark"]{--b0:#08090d;--b1:#101117;--b2:#161822;--b3:#1e2130;--t0:#f3f4f8;--t1:#a7aab8;--t2:#6f7284;--br1:#ffffff10;--br2:#ffffff1f}
+[data-theme="light"]{--b0:#f5f6fa;--b1:#ffffff;--b2:#eef0f6;--b3:#e2e5ef;--t0:#171923;--t1:#5d6172;--t2:#9296a6;--br1:#00000010;--br2:#0000001e}
+[data-theme="black"]{--b0:#050507;--b1:#0b0c11;--b2:#12131b;--b3:#1a1c28;--t0:#f0f0f4;--t1:#a4a6b3;--t2:#636576;--br1:#ffffff0e;--br2:#ffffff1c}
 
 *{box-sizing:border-box;margin:0;padding:0}
 body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif;background:var(--b0);color:var(--t0);line-height:1.5;font-size:14px}
+::selection{background:var(--accent);color:#0b140b}
 .w{max-width:1200px;margin:0 auto;padding:0 16px 60px}
 .muted{color:var(--t2);font-size:12px}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px;background:var(--b2);padding:1px 4px;border:1px solid var(--br1)}
@@ -403,3 +413,58 @@ body.simple .panel{box-shadow:none}
 .accent-custom input[type="color"]::-webkit-color-swatch-wrapper{padding:0}
 .accent-custom input[type="color"]::-webkit-color-swatch{border:none;border-radius:0}
 .accent-custom input[type="color"]::-moz-color-swatch{border:none;border-radius:0}
+
+/* ── скругления, выделение блоков и аккуратная палитра (в духе entbtw) ── */
+code,pre.code,.output.md code,.output.md pre{border-radius:6px}
+.panel{border-radius:var(--radius-lg);transition:border-color .18s ease,box-shadow .18s ease}
+.panel:hover{border-color:var(--br2)}
+.card{border-radius:var(--radius);transition:border-color .18s ease,box-shadow .18s ease,transform .18s ease}
+.card:hover{border-color:var(--br2);box-shadow:var(--shadow-hover);transform:translateY(-1px)}
+.list{border-radius:var(--radius);overflow:hidden}
+.list-row{transition:background .15s ease}
+.list-row:hover{background:var(--b3)}
+.b{border-radius:var(--radius-sm);transition:background .15s,border-color .15s,color .15s,box-shadow .15s,transform .1s}
+.b:hover{background:var(--b2)}
+.b-p{background:var(--accent);color:#0b140b;border-color:var(--accent);font-weight:600}
+.b-p:hover{background:var(--accent-bright);border-color:var(--accent-bright);color:#0b140b;opacity:1}
+.b-p:disabled{opacity:.5}
+.b-sm{border-radius:6px}
+.fg input,.fg select,.fg textarea,.search{border-radius:var(--radius-sm);background:var(--b2);border:1px solid var(--br1);transition:border-color .18s,box-shadow .18s,background .18s}
+.fg input:focus,.fg select:focus,.fg textarea:focus,.search:focus{border-color:var(--accent);box-shadow:0 0 0 3px var(--ag);outline:none}
+.fg input:hover,.fg select:hover,.fg textarea:hover,.search:hover{border-color:var(--br2)}
+.notice,.toast,#tip,.md,.login-box,.checks,.bm-card,.ocr-preview,.ocr-recognized,.ocr-summary-block,.doc-card,.rec-thumb,.rec-list .list-row{border-radius:var(--radius)}
+.doc-card,.bm-card,.ocr-result{border-radius:var(--radius);transition:border-color .18s ease,box-shadow .18s ease,transform .18s ease}
+.doc-card:hover,.bm-card:hover,.ocr-result:hover{border-color:var(--br2);box-shadow:var(--shadow-hover);transform:translateY(-1px)}
+.doc-thumb{border-radius:var(--radius) var(--radius) 0 0}
+.rec-thumb{border-radius:8px}
+.tag,.verdict-label{border-radius:var(--radius-pill);padding:2px 8px}
+.verdict-label{padding:1px 7px}
+.chip{border-radius:8px}
+.bar,.bar i{border-radius:var(--radius-pill)}
+.legend i{border-radius:4px}
+.hb-t,.hb-t i{border-radius:var(--radius-pill)}
+
+/* вкладки-таблетки с мягким выделением активной */
+.nt{align-items:center;gap:2px;padding:0 2px}
+.ntb{border-bottom:none;border-radius:var(--radius-pill);min-height:36px;height:36px;margin:0 1px;padding:0 12px;transition:background .15s,color .15s,box-shadow .15s}
+.ntb:hover{background:var(--b2);color:var(--t0)}
+.ntb.a{background:var(--ag);color:var(--accent);border-bottom:none;box-shadow:inset 0 0 0 1px var(--br2)}
+
+/* акцентная палитра: ровные скруглённые образцы и аккуратный блок «Свой цвет» */
+.accent-picker{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.accent-swatches{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.accent-swatch{width:32px;height:32px;border-radius:10px;border:2px solid var(--br2);cursor:pointer;padding:0;position:relative;transition:transform .12s,border-color .12s,box-shadow .12s;background-clip:padding-box}
+.accent-swatch:hover{transform:translateY(-1px);border-color:var(--t1)}
+.accent-swatch.active{border-color:var(--b0);box-shadow:0 0 0 2px var(--accent)}
+.accent-swatch.active::after{content:'✓';position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#fff;font-size:14px;font-weight:700;text-shadow:0 1px 2px rgba(0,0,0,.55)}
+.accent-custom{display:inline-flex;align-items:center;gap:10px;height:40px;padding:0 14px 0 6px;border:1px solid var(--br1);border-radius:12px;background:var(--b2);color:var(--t1);font-size:12px;cursor:pointer;white-space:nowrap;transition:border-color .18s,background .18s,color .18s}
+.accent-custom:hover{border-color:var(--br2);background:var(--b3);color:var(--t0)}
+.fg .accent-custom input[type="color"],.accent-custom input[type="color"]{width:28px;height:28px;min-height:28px;padding:0;border:none;border-radius:8px;background:transparent;cursor:pointer;appearance:none;-webkit-appearance:none;overflow:hidden;box-shadow:inset 0 0 0 1px var(--br2)}
+.accent-custom input[type="color"]::-webkit-color-swatch-wrapper{padding:0}
+.accent-custom input[type="color"]::-webkit-color-swatch{border:none;border-radius:7px}
+.accent-custom input[type="color"]::-moz-color-swatch{border:none;border-radius:7px}
+
+@media(max-width:760px){
+  .md,.md-wide{border-radius:0}
+  .card:hover,.doc-card:hover,.bm-card:hover,.ocr-result:hover,.panel:hover{transform:none;box-shadow:none}
+}

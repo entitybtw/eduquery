@@ -24,7 +24,7 @@ const state = {
   prevEngineRunning: false,
   prevDl: {},
   theme: localStorage.getItem('eq-theme') || 'dark',
-  accent: localStorage.getItem('eq-accent') || '#7a9db8',
+  accent: localStorage.getItem('eq-accent') || '#aae5a4',
   columns: [],
   columnTemplates: [],
   editColumnId: null,
@@ -269,17 +269,18 @@ function tab(name) {
 // ─────────────────────────────── Тема ───────────────────────────────
 
 const ACCENT_PRESETS = [
+  { name: 'Мятный', color: '#aae5a4' },
+  { name: 'Зелёный', color: '#86d07f' },
+  { name: 'Небесный', color: '#9dbfe0' },
   { name: 'Стальной синий', color: '#7a9db8' },
   { name: 'Синий', color: '#2a78d6' },
   { name: 'Индиго', color: '#6366f1' },
   { name: 'Фиолетовый', color: '#8b5cf6' },
   { name: 'Бирюзовый', color: '#149e9e' },
-  { name: 'Зелёный', color: '#2e9d6b' },
   { name: 'Янтарный', color: '#c28a2c' },
   { name: 'Оранжевый', color: '#d9773a' },
   { name: 'Красный', color: '#c45a5a' },
   { name: 'Розовый', color: '#c25a8a' },
-  { name: 'Графитовый', color: '#6b7280' },
 ];
 
 function renderAccentSwatches() {
@@ -815,7 +816,8 @@ function openNewStudent() {
   const msg = $('nsMsg');
   if (msg) { msg.textContent = ''; msg.className = 'output'; }
   $('mNewStudent').classList.add('on');
-  setTimeout(() => { const el = $('nsName'); if (el) el.focus(); }, 30);
+  const nameEl = $('nsName');
+  if (nameEl) nameEl.focus();
 }
 
 function closeNewStudent() { $('mNewStudent').classList.remove('on'); }
