@@ -9,8 +9,9 @@ llama.cpp running **on your own server**. Student data never leaves your machine
 - One container, no external services, no API keys.
 - **Document scanning:** take a photo from a phone or computer; a vision model reads the image
   itself — layout of blocks, headings, logos, emblems, seals and signatures — detects the document
-  type and fields and adds a portfolio record. OCR via `tesseract` is only a partial hint and a
-  fallback for text models.
+  type, writes a verdict, matches the student automatically and attaches the document with the
+  verdict to the student's gallery and portfolio without confirmation. OCR via `tesseract` is
+  only a partial hint and a fallback for text models.
 - **Custom table columns:** text, number, date and select fields; column templates for portfolio
   and contacts.
 - **Simple mode** and a mobile-friendly UI: large controls, comfortable forms and one switch to
@@ -31,7 +32,7 @@ llama.cpp running **on your own server**. Student data never leaves your machine
 - Tables in and out: import CSV/JSON, export the table you are looking at.
 - Password login and fictional demo data included.
 
-Current version: **0.2.0**. Detailed documentation is in Russian in [`docs/README.md`](docs/README.md).
+Current version: **0.3.0**. Detailed documentation is in Russian in [`docs/README.md`](docs/README.md).
 
 ## Quick start
 
@@ -95,7 +96,7 @@ the document text manually.
 |---|---|
 | Overview | Summary per group, activity trends |
 | Students | Table with grades, absences, portfolio, remarks, meals, school and custom columns; student card with a document gallery; manual records; profile |
-| Scan | Camera/gallery upload, recognition by a vision model from the image itself (layout, logos, seals, signatures), OCR as a partial hint/fallback, document type and field detection, auto-adding to the portfolio on a confident match, manual edits, scan history, document and photo export |
+| Scan | Camera/gallery upload, recognition by a vision model from the image itself (layout, logos, seals, signatures), OCR as a partial hint/fallback, document type detection, AI verdict and document data, automatic student match and attachment to the student's gallery and portfolio without confirmation, scan history, document and photo export |
 | Statistics | Charts and counters: grade distribution, grades by subject, absences by reason and month, portfolio by kind and level, praises and remarks, meals, trends, group comparison, top-10 students |
 | AI analysis | Student review, official characteristic, compare two students, group overview, free-form question |
 | Benchmarks | Compare installed models on one task: answers side by side, tokens/s, duration, loop flag, 1–5 rating, history and CSV |
@@ -108,33 +109,40 @@ the document text manually.
 
 ### Document scanning
 
-- On a phone **"Take a photo"** opens the camera and **"Choose from gallery"** picks a file. On a
-  computer you can choose an image or paste text manually.
+- On a phone **"Take a photo"** opens the camera and **"Choose a photo"** picks a file. On a
+  computer you can choose an image; manual text input is hidden in a collapsible block.
 - After choosing a photo the server stores the image in `data/uploads/ocr/`, optionally runs
   `tesseract` and keeps the partial OCR text and heuristic fields. It matches a student by name,
-  group and school.
+  group and school (taking case endings into account).
 - Then a model is called automatically: if the installed model has a projector (`mmproj`), the
   photo is sent to the vision model (the active vision model is preferred by default). The model
   analyses the image itself — layout and reading order, headings, logo/emblem, seals, stamps,
-  signatures and dates — detects the document type and issuing organisation, and returns fields
-  and the full recognised text. OCR text is not passed to the vision model so it reads the photo
-  on its own. Without a vision model the OCR text is used as a partial hint for a text model. The
-  result is stored in `ocr_model_results` and metrics go to `usage_metrics` with
-  `source="ocr_scan"`.
-- On a confident student match (`confidence ≥ 0.75`) the record is added to the portfolio together
-  with the photo (`details.image_url`). The "Add to portfolio automatically" checkbox disables
-  auto-adding; fields and the student can always be corrected manually.
-- Fields are editable; you can pick a student, save the school to their profile and optionally fill
-  one of your custom columns. **"Add to portfolio"** creates a record with `details.source = "ocr"`,
-  the recognised text and a link to the photo.
+  signatures and dates — detects the document type and issuing organisation, writes a coherent
+  verdict on the document (1–3 sentences with the student's name, event and result), determines a
+  meaningful event/contest/course title and the remaining fields, and returns fields and the full
+  recognised text. OCR text is not passed to the vision model so it reads the photo on its own.
+  Without a vision model the OCR text is used as a partial hint for a text model. The result is
+  stored in `ocr_model_results` and metrics go to `usage_metrics` with `source="ocr_scan"`.
+- The flow is as simple as possible: take a photo — the model identifies the student, writes a
+  verdict and immediately attaches the document to the student's gallery and portfolio. There is no
+  checkbox, no "check the data" step and no confirmation; no confidence threshold is required. The
+  result card shows the photo, metadata tags, the **"AI verdict"**, the full document text in a
+  collapsible block, the status "Document added to gallery and portfolio: <name>" and an
+  "Open student" button. If no student is matched automatically, a student selector is shown —
+  choosing a student adds the document immediately without a separate button.
+- The portfolio record gets `details.source = "ocr"`, the verdict/summary (`comment` and
+  `details.summary`), title, result, photo, recognised text and a link to the scan. The simplified
+  `POST /api/v1/ocr/apply` accepts only `scan_id` and `student_id` and takes fields and summary
+  from the stored scan recognition.
 - If `tesseract` is missing or fails but a vision model is installed, the scan is kept and
-  recognised from the photo. Without a vision model a readable message is shown and the text can be
-  pasted and parsed manually.
-- The **document gallery** in the student card shows photos of all scans; from there you can open a
-  scan in the scanner and download the student's documents (CSV) or photos (ZIP).
+  recognised from the photo. Without a vision model a readable message is shown and the text can
+  be pasted and recognised manually.
+- The **document gallery** in the student card shows photos and AI verdicts of all scans; the
+  portfolio shows an enlarged thumbnail, title, AI verdict and full text. From the gallery you can
+  open a scan in the scanner and download the student's documents (CSV) or photos (ZIP).
 - **Separate document export:** `documents.csv` is the table of recognised documents with fields,
-  text, model and application status; `ocr-images.zip` contains the document photos. Both exports
-  accept student filters (`q`, `group`) or a specific student (`student_id`).
+  summary, text, model and application status; `ocr-images.zip` contains the document photos. Both
+  exports accept student filters (`q`, `group`) or a specific student (`student_id`).
 - **Model statistics** are collected automatically on every AI call. In Settings (with the `models`
   permission) you see overall figures, breakdowns by model, source, model × source pair and recent
   calls; a separate panel shows document recognition quality (calls, errors, JSON rate, speed,
@@ -356,7 +364,7 @@ and prompts, `web/assets/app.js`, `stats.js`, `ocr.js` — client logic and scan
 - **OCR says tesseract is not installed** — Docker includes it; for local runs install
   `tesseract-ocr` with Russian (`tesseract-ocr-rus`) or set `EDUQUERY_TESSERACT`. When a vision
   model is installed the photo is recognised from the image; otherwise paste the document text
-  manually and press "Parse text".
+  manually and press "Recognize text".
 - **Document recognition by a model does not start** — requires `analyze`, an installed engine and
   at least one installed model; to read photos you need a vision model with a projector
   (`qwen2.5-vl-3b`), otherwise the OCR text is used.

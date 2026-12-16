@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Электронный Завуч</title>
-<meta name="app-version" content="0.2.0">
+<meta name="app-version" content="0.3.0">
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/assets/style.css">
 </head>
@@ -175,75 +175,63 @@
       <div id="ocrStatus" class="notice" style="display:none"></div>
       <div class="grid2">
         <div class="panel">
-          <h3>1. Фотография или текст документа</h3>
+          <h3>Сфотографировать или загрузить документ</h3>
           <div class="ocr-camera-btns">
-            <button class="b b-p" onclick="$('ocrCameraInput').click()">Сфотографировать</button>
-            <button class="b" onclick="$('ocrGalleryInput').click()">Выбрать из галереи</button>
+            <button class="b b-p b-big" onclick="$('ocrCameraInput').click()">Сфотографировать</button>
+            <button class="b b-big" onclick="$('ocrGalleryInput').click()">Выбрать фото</button>
             <input type="file" id="ocrCameraInput" accept="image/*" capture="environment" style="display:none" onchange="handleOcrFile(this)">
             <input type="file" id="ocrGalleryInput" accept="image/*" style="display:none" onchange="handleOcrFile(this)">
           </div>
+          <div class="hint">Сфотографируйте или выберите фото — нейросеть сама определит ученика, составит вердикт и добавит документ в его галерею и портфолио.</div>
+          <details class="ocr-advanced" style="margin-top:10px">
+            <summary>Настройки распознавания</summary>
+            <div class="fg" style="margin-top:8px"><label>Модель для распознавания</label>
+              <select id="ocrModel"><option value="">Авто: vision-модель (читает фото)</option></select>
+              <div class="hint">Нейросеть сама читает фотографию: расположение блоков, заголовки, логотипы, эмблемы, печати, штампы и подписи. OCR — лишь частичная подсказка для текстовых моделей.</div>
+            </div>
+          </details>
           <div id="ocrPreviewWrap" class="ocr-preview" style="display:none">
             <img id="ocrPreview" alt="Предпросмотр документа">
           </div>
-          <div class="fg" style="margin-top:10px"><label>Модель для распознавания</label>
-            <select id="ocrModel"><option value="">Авто: vision-модель (читает фото)</option></select>
-            <div class="hint">Нейросеть сама читает фотографию: расположение блоков, заголовки, логотипы, эмблемы, печати, штампы и подписи. OCR ниже — лишь частичная подсказка.</div>
-          </div>
-          <label class="check" style="margin-bottom:10px"><input type="checkbox" id="ocrAutoApply" checked> Автоматически добавлять в портфолио при уверенном совпадении ученика</label>
-          <div class="fg" style="margin-top:10px"><label>Текст OCR (частично; можно исправить вручную)</label>
-            <textarea id="ocrText" rows="6" placeholder="Сфотографируйте документ или вставьте сюда текст…"></textarea>
-          </div>
-          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-            <button class="b" onclick="parseOcrText()">Разобрать текст</button>
-            <button class="b b-p" data-perm="analyze" onclick="analyzeOcr()">Распознать с ИИ</button>
-            <span id="ocrMatchHint" class="muted"></span>
-          </div>
-          <div class="fg" style="margin-top:10px"><label>Текст, распознанный ИИ</label>
-            <textarea id="ocrAiText" rows="4" readonly placeholder="Появится после распознавания фотографии моделью…"></textarea>
-          </div>
+          <div id="ocrMatchHint" class="muted" style="margin-top:8px"></div>
+          <details class="ocr-advanced" style="margin-top:10px">
+            <summary>Вставить текст документа вручную</summary>
+            <div class="fg" style="margin-top:8px">
+              <textarea id="ocrText" rows="5" placeholder="Вставьте текст документа, если нет фото…"></textarea>
+            </div>
+            <button class="b" data-perm="analyze" onclick="analyzeOcrText()">Распознать по тексту</button>
+          </details>
         </div>
-        <div class="panel">
-          <h3>2. Проверьте данные</h3>
+        <div class="panel" id="ocrResultCard" style="display:none">
+          <div class="panel-h">
+            <h3>Документ и вердикт ИИ</h3>
+            <span id="ocrResultTag" class="muted"></span>
+          </div>
           <div id="ocrAiSummary" class="notice" style="display:none"></div>
-          <div class="form-grid">
-            <div class="fg"><label>Тип документа</label><input id="ocrDocType" list="dlOcrDocType" placeholder="Грамота"></div>
-            <div class="fg"><label>Категория</label><input id="ocrCategory" placeholder="Грамота"></div>
-            <div class="fg"><label>Название / событие</label><input id="ocrTitle" placeholder="Олимпиада по математике"></div>
-            <div class="fg"><label>Ученик (как в документе)</label><input id="ocrStudentName" placeholder="Иванов Иван"></div>
-            <div class="fg"><label>Школа</label><input id="ocrSchool"></div>
-            <div class="fg"><label>Класс / группа</label><input id="ocrGroup"></div>
-            <div class="fg"><label>Уровень</label>
-              <select id="ocrLevel">
-                <option value="">Не указан</option>
-                <option>Школьный</option><option>Муниципальный</option><option>Региональный</option>
-                <option>Всероссийский</option><option>Международный</option>
-              </select></div>
-            <div class="fg"><label>Результат / место</label><input id="ocrResult" placeholder="1 место"></div>
-            <div class="fg"><label>Предмет</label><input id="ocrSubject"></div>
-            <div class="fg"><label>Дата</label><input id="ocrDate" type="date"></div>
-            <div class="fg"><label>Комментарий</label><input id="ocrComment"></div>
+          <div id="ocrResultMeta" class="ocr-meta"></div>
+          <div class="ocr-summary-block">
+            <div class="ocr-summary-label">Вердикт нейросети</div>
+            <div id="ocrResultSummary" class="ocr-summary-text"></div>
           </div>
-          <datalist id="dlOcrDocType">
-            <option>Грамота</option><option>Диплом</option><option>Благодарность</option>
-            <option>Сертификат</option><option>Достижение</option><option>Медаль</option>
-          </datalist>
-          <div class="fg"><label>Ученик в базе</label><select id="ocrStudent"></select></div>
-          <label class="check" style="margin-bottom:10px"><input type="checkbox" id="ocrUpdateSchool" checked> Сохранить школу в профиль ученика</label>
-          <div class="form-grid">
-            <div class="fg"><label>Заполнить столбец (необязательно)</label><select id="ocrCustomCol"><option value="">— не заполнять —</option></select></div>
-            <div class="fg"><label>Значение столбца</label><input id="ocrCustomVal" placeholder="Например: Грамота, 1 место"></div>
+          <details class="ocr-advanced" style="margin-top:8px">
+            <summary>Текст документа</summary>
+            <div id="ocrAiText" class="ocr-recognized-text" style="margin-top:6px"></div>
+          </details>
+          <div id="ocrManualBlock" style="display:none;margin-top:12px">
+            <div class="fg"><label>Ученик</label>
+              <select id="ocrStudent"></select>
+            </div>
+            <div class="hint" id="ocrManualHint">Ученик не определён автоматически — выберите его, и документ сразу добавится в галерею и портфолио.</div>
           </div>
-          <button class="b b-p" onclick="applyOcr()">Добавить в портфолио</button>
+          <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:10px">
+            <button class="b b-p" id="ocrOpenStudentBtn" style="display:none" onclick="openAppliedStudent()">Открыть ученика</button>
+          </div>
           <div id="ocrApplyMsg" class="output"></div>
+          <details class="ocr-advanced" id="ocrResultPanel" style="display:none;margin-top:12px">
+            <summary>Подробности распознавания</summary>
+            <div id="ocrResults" class="ocr-results"></div>
+          </details>
         </div>
-      </div>
-
-      <div class="panel" id="ocrResultPanel" style="display:none">
-        <div class="panel-h">
-          <h3>Ответ модели на документ</h3>
-          <span id="ocrResultTag" class="muted"></span>
-        </div>
-        <div id="ocrResults" class="ocr-results"></div>
       </div>
 
       <div class="panel">

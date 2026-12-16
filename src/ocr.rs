@@ -49,6 +49,9 @@ pub struct OcrFields {
     pub comment: String,
     #[serde(default)]
     pub category: String,
+    /// Краткая связная сводка документа для портфолио (делает модель).
+    #[serde(default)]
+    pub summary: String,
     /// Текст документа, распознанный моделью (в том числе по фотографии).
     #[serde(default)]
     pub recognized_text: String,
@@ -586,6 +589,7 @@ pub fn parse_fields(text: &str) -> OcrFields {
         date,
         comment: String::new(),
         category,
+        summary: String::new(),
         recognized_text: cleaned,
     }
 }
@@ -603,6 +607,20 @@ struct StudentMatch {
 
 fn token_set(s: &str) -> HashSet<String> {
     norm_compare(s).split_whitespace().map(|x| x.to_string()).collect()
+}
+
+/// Сравнение частей ФИО с учётом падежных окончаний: «Нестеровой» ~ «Нестерова»,
+/// «Татьяне» ~ «Татьяна». Требуем длинный общий префикс, чтобы не путать разные имена.
+fn name_token_matches(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let min_len = a.chars().count().min(b.chars().count());
+    if min_len < 3 {
+        return false;
+    }
+    let need = if min_len <= 5 { min_len.saturating_sub(1) } else { min_len.saturating_sub(2) };
+    a.chars().zip(b.chars()).take_while(|(x, y)| x == y).count() >= need
 }
 
 fn match_student_conn(conn: &rusqlite::Connection, fields: &OcrFields, text: &str) -> Option<StudentMatch> {
@@ -630,10 +648,18 @@ fn match_student_conn(conn: &rusqlite::Connection, fields: &OcrFields, text: &st
         if name_tokens.is_empty() {
             continue;
         }
+        let all_present = name_tokens
+            .iter()
+            .all(|t| hay_tokens.iter().any(|h| name_token_matches(t, h)));
         let mut score = if !name_norm.is_empty() && hay.contains(&name_norm) {
             1.0
+        } else if all_present {
+            0.98
         } else {
-            let present = name_tokens.iter().filter(|t| hay_tokens.contains(**t)).count();
+            let present = name_tokens
+                .iter()
+                .filter(|t| hay_tokens.iter().any(|h| name_token_matches(t, h)))
+                .count();
             let ratio = present as f64 / name_tokens.len() as f64;
             if present < 2 && name_tokens.len() >= 2 {
                 continue;
@@ -717,6 +743,7 @@ fn fields_summary(f: &OcrFields) -> Value {
         "date": f.date,
         "comment": f.comment,
         "category": f.category,
+        "summary": f.summary,
         "recognized_text": f.recognized_text,
     })
 }
@@ -1028,13 +1055,7 @@ fn apply_scan_to_portfolio(
     scan_meta: Option<&(String, String, String)>,
 ) -> Result<i64, String> {
     let doc_type = f.doc_type.trim();
-    let title = if !f.title.trim().is_empty() {
-        f.title.trim().to_string()
-    } else if !doc_type.is_empty() {
-        doc_type.to_string()
-    } else {
-        "Достижение".to_string()
-    };
+    let title = resolve_title(f);
     let category = if !f.category.trim().is_empty() {
         f.category.trim().to_string()
     } else if !doc_type.is_empty() {
@@ -1042,22 +1063,13 @@ fn apply_scan_to_portfolio(
     } else {
         "Достижение".to_string()
     };
-    let mut comment_parts: Vec<String> = Vec::new();
-    if !f.result.trim().is_empty() {
-        comment_parts.push(f.result.trim().to_string());
-    }
-    if !f.comment.trim().is_empty() && !comment_parts.iter().any(|x| x == f.comment.trim()) {
-        comment_parts.push(f.comment.trim().to_string());
-    }
-    if let Some(m) = scan_meta {
-        if !m.1.trim().is_empty() {
-            comment_parts.push(format!("Источник: {} (OCR)", m.1.trim()));
-        }
-        if !m.2.trim().is_empty() {
-            comment_parts.push(format!("Файл: {}", m.2.trim()));
-        }
-    }
-    let comment = comment_parts.join(" · ");
+    let summary = if !f.summary.trim().is_empty() {
+        summary_with_student(&f.summary, &f.student_name)
+    } else {
+        fallback_summary(f)
+    };
+    // Сводка модели показывается в карточке ученика и участвует в контексте ИИ.
+    let comment = summary.clone();
 
     let raw_text = scan_meta.map(|s| s.0.clone()).unwrap_or_default();
     let recognized_text = if !f.recognized_text.trim().is_empty() {
@@ -1075,6 +1087,8 @@ fn apply_scan_to_portfolio(
         "source": "ocr",
         "scan_id": scan_id,
         "doc_type": doc_type,
+        "title": title,
+        "summary": summary,
         "result": f.result.trim(),
         "student_name": f.student_name.trim(),
         "school": f.school.trim(),
@@ -1148,13 +1162,13 @@ pub async fn apply_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ApplyReq>,
 ) -> Response {
-    let scan: Option<(String, String, String)> = if let Some(scan_id) = req.scan_id {
+    let scan: Option<(String, String, String, String)> = if let Some(scan_id) = req.scan_id {
         let conn = state.db.conn();
         match conn
             .query_row(
-                "SELECT ocr_text, original_filename, image_path FROM ocr_scans WHERE id = ?1",
+                "SELECT ocr_text, original_filename, image_path, fields_json FROM ocr_scans WHERE id = ?1",
                 params![scan_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
         {
@@ -1181,17 +1195,36 @@ pub async fn apply_handler(
         return err("ученик не найден", StatusCode::NOT_FOUND);
     };
 
+    // Упрощённый сценарий: интерфейс передаёт только scan_id и student_id,
+    // а поля и сводку берём из распознавания, сохранённого у скана.
+    let mut fields = req.fields.clone();
+    let req_empty = fields.doc_type.trim().is_empty()
+        && fields.title.trim().is_empty()
+        && fields.student_name.trim().is_empty()
+        && fields.summary.trim().is_empty()
+        && fields.recognized_text.trim().is_empty();
+    if req_empty {
+        if let Some((_, _, _, fields_raw)) = scan.as_ref() {
+            if let Ok(stored) = serde_json::from_str::<OcrFields>(fields_raw) {
+                fields = stored;
+            }
+        }
+    }
+
+    let scan_meta = scan
+        .as_ref()
+        .map(|(t, f, p, _)| (t.clone(), f.clone(), p.clone()));
     let activity_id = match apply_scan_to_portfolio(
         &state,
         req.scan_id,
         req.student_id,
         &student_name,
-        &req.fields,
+        &fields,
         req.update_school,
         &req.custom,
         req.used_result_id,
         false,
-        scan.as_ref(),
+        scan_meta.as_ref(),
     ) {
         Ok(id) => id,
         Err(e) => return err(e, StatusCode::BAD_REQUEST),
@@ -1202,6 +1235,7 @@ pub async fn apply_handler(
         "activity_id": activity_id,
         "student_id": req.student_id,
         "student_name": student_name,
+        "summary": fields.summary,
     }))
     .into_response()
 }
@@ -1209,21 +1243,27 @@ pub async fn apply_handler(
 // ─────────────────────────────── HTTP: распознавание документа моделью ───────────────────────────────
 
 const OCR_SYSTEM_PROMPT: &str = "\
-Ты распознаёшь грамоты, дипломы, сертификаты, благодарности и другие документы об успехах ученика. \
+Ты распознаёшь грамоты, дипломы, сертификаты, благодарности и другие документы об успехах ученика \
+и делаешь краткую сводку документа для портфолио ученика. \
 Если передано изображение — анализируй само изображение целиком: расположение и порядок текстовых блоков, заголовки, рамки, шрифты, логотипы, эмблемы, гербы, печати, штампы, подписи и даты. \
 Определяй тип документа и организацию/школу в том числе по логотипу, эмблеме и печатям, а не только по отдельным словам. \
 Если передан только текст OCR — он может быть частичным и с ошибками; восстанови документ по смыслу. \
 Отвечай ТОЛЬКО одним JSON-объектом без пояснений и без markdown. \
-Используй ключи: recognized_text, doc_type, title, student_name, school, group_name, level, result, subject, date, comment, category. \
+Ключи JSON: recognized_text, summary, doc_type, title, student_name, school, group_name, level, result, subject, date, comment, category. \
 recognized_text — полный распознанный текст документа в логическом порядке, как он написан на изображении. \
-doc_type и category — вид документа: Грамота, Диплом, Благодарность, Сертификат, Медаль или Достижение. \
-Не придумывай данные, которых нет в документе: если поле не встречается, оставь пустую строку. \
-Дату верни в формате ГГГГ-ММ-ДД, если она есть в документе. \
-level — один из вариантов: Школьный, Муниципальный, Региональный, Всероссийский, Международный или пустая строка.";
+summary — главное поле: связная сводка документа на 1–3 предложения простыми словами. Напиши, что это за документ, кому он выдан (обязательно назови ФИО ученика, если оно есть в документе), за что или в честь чего, какой результат или место и когда, если это есть в документе. Не перечисляй поля списком и не повторяй канцелярские шаблоны вроде «Награждается…» или «Настоящая грамота…». \
+doc_type — вид документа: Грамота, Диплом, Благодарность, Сертификат, Медаль или Достижение; category — то же или более точный вид (например «Похвальная грамота»). \
+title — короткое название события, конкурса, олимпиады, курса или номинации (например «Онлайн-курс „Интернет-маркетинг 2.0“» или «Школьная олимпиада по математике»). Не пиши в title просто «Грамота», «Награждается» или обрывок фразы. \
+student_name — ФИО ученика в именительном падеже (например, если в документе «Нестеровой Татьяне» — «Нестерова Татьяна»), только имя без подписей и должностей. \
+result — результат или награда: «1 место», «победитель», «призёр», «лауреат» и т. п., если указано. \
+subject — предмет или тема, если указаны. \
+level — один из вариантов: Школьный, Муниципальный, Региональный, Всероссийский, Международный или пустая строка. \
+date — дата документа в формате ГГГГ-ММ-ДД, если она есть. \
+Не придумывай данные, которых нет в документе: если поле не встречается, оставь пустую строку.";
 
 fn build_ocr_extract_prompt(text: &str) -> String {
     format!(
-        "OCR-текст документа (частичный, может содержать ошибки и пропуски):\n---\n{}\n---\n\nВосстанови документ по смыслу и верни JSON с полями документа, включая recognized_text (полный исправленный текст документа).",
+        "OCR-текст документа (частичный, может содержать ошибки и пропуски):\n---\n{}\n---\n\nВосстанови документ по смыслу и верни JSON со всеми ключами из системной инструкции: в summary — короткую связную сводку документа, в title — название события/конкурса/курса, в recognized_text — полный исправленный текст документа.",
         text.chars().take(8000).collect::<String>()
     )
 }
@@ -1233,8 +1273,8 @@ fn build_ocr_vision_prompt() -> String {
         "На изображении — документ ученика (грамота, диплом, сертификат, благодарность или другой). \
 Самостоятельно прочитай изображение: определи расположение и порядок блоков, заголовки, логотип/эмблему/герб, печати, штампы, подписи и даты. \
 По оформлению и логотипу пойми, какой это документ и какая организация/школа его выдала. \
-Верни JSON с полями документа, включая recognized_text — полный текст документа в логическом порядке. \
-Не пересказывай документ, а распознай его текст и реквизиты.",
+Верни JSON со всеми ключами из системной инструкции: в summary — короткую связную сводку документа, в title — название события/конкурса/курса, в recognized_text — полный текст документа в логическом порядке. \
+Не пересказывай документ вместо распознавания: поля должны опираться на текст и реквизиты документа.",
     )
 }
 
@@ -1272,6 +1312,7 @@ fn fields_from_llm_value(v: &Value) -> OcrFields {
         date: pick(v, &["date", "issued_at", "дата", "дата_выдачи"]),
         comment: pick(v, &["comment", "description", "комментарий", "описание"]),
         category: pick(v, &["category", "категория", "вид_документа"]),
+        summary: pick(v, &["summary", "сводка", "краткое_описание", "кратко"]),
         recognized_text: pick(v, &[
             "recognized_text",
             "text",
@@ -1334,13 +1375,114 @@ fn is_generic_title(title: &str, doc_type: &str) -> bool {
     )
 }
 
+fn looks_like_fragment(title: &str) -> bool {
+    let t = title.trim();
+    if t.chars().count() < 3 {
+        return true;
+    }
+    matches!(t.chars().last().unwrap(), '!' | '?' | ',' | ';' | ':')
+}
+
+fn meaningful_title(title: &str, doc_type: &str) -> bool {
+    !title.trim().is_empty()
+        && !is_generic_title(title, doc_type)
+        && !looks_like_fragment(title)
+}
+
+/// Сводка документа по полям, если модель не вернула её текстом.
+fn fallback_summary(f: &OcrFields) -> String {
+    let doc = if !f.doc_type.trim().is_empty() {
+        f.doc_type.trim()
+    } else {
+        "Документ"
+    };
+    let mut s = doc.to_string();
+    let title = f.title.trim();
+    if meaningful_title(title, &f.doc_type) {
+        s.push_str(&format!(" «{}»", title));
+    }
+    if !f.student_name.trim().is_empty() {
+        s.push_str(&format!(" — {}", f.student_name.trim()));
+    }
+    if !f.result.trim().is_empty() {
+        s.push_str(&format!(", результат: {}", f.result.trim()));
+    }
+    if !f.subject.trim().is_empty() {
+        s.push_str(&format!(", предмет: {}", f.subject.trim()));
+    }
+    if !f.date.trim().is_empty() {
+        s.push_str(&format!(", дата: {}", f.date.trim()));
+    }
+    if !f.school.trim().is_empty() {
+        s.push_str(&format!(", организация: {}", f.school.trim()));
+    }
+    let comment = f.comment.trim();
+    if !comment.is_empty() && !s.contains(comment) {
+        s.push_str(&format!(". {}", comment));
+    }
+    if !matches!(s.chars().last(), Some('.') | Some('!') | Some('?')) {
+        s.push('.');
+    }
+    s
+}
+
+/// Есть ли в сводке ФИО ученика (с учётом падежных окончаний).
+fn summary_has_student(summary: &str, student_name: &str) -> bool {
+    let name_tokens: Vec<String> = norm_compare(student_name)
+        .split_whitespace()
+        .map(str::to_string)
+        .collect();
+    if name_tokens.is_empty() {
+        return true;
+    }
+    let sum_tokens = token_set(summary);
+    name_tokens
+        .iter()
+        .all(|t| sum_tokens.iter().any(|h| name_token_matches(t, h)))
+}
+
+/// Если модель не назвала ученика в сводке, дописываем ФИО в скобках.
+fn summary_with_student(summary: &str, student_name: &str) -> String {
+    let summary = summary.trim();
+    let name = student_name.trim();
+    if name.is_empty() || summary.is_empty() || summary_has_student(summary, name) {
+        return summary.to_string();
+    }
+    let base = summary.trim_end_matches(['.', '!', '?']).trim();
+    format!("{} ({}).", base, name)
+}
+
+/// Короткий заголовок для портфолио: осмысленное название события, иначе вид документа.
+fn resolve_title(f: &OcrFields) -> String {
+    let t = f.title.trim();
+    if meaningful_title(t, &f.doc_type) {
+        return t.chars().take(180).collect();
+    }
+    let dt = f.doc_type.trim();
+    if !dt.is_empty() {
+        return dt.chars().take(180).collect();
+    }
+    let summary = f.summary.trim();
+    if !summary.is_empty() {
+        let first = summary
+            .split(['.', '!', '?'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !first.is_empty() && first.chars().count() <= 90 {
+            return first.to_string();
+        }
+    }
+    "Достижение".to_string()
+}
+
 /// Слияние эвристического разбора и ответа модели.
 ///
 /// Для текстовых моделей (они видят только OCR-текст) приоритет у эвристики:
 /// модель заполняет пустые поля, но не затирает уже найденные. Для vision-моделей
 /// приоритет у ответа модели, кроме заведомо некорректных значений (неизвестный
-/// уровень, общий заголовок «Награждается»). Распознанный текст не укорачиваем:
-/// если модель вернула лишь заголовок, оставляем полный текст OCR.
+/// уровень, общий заголовок «Награждается», обрывок фразы). Распознанный текст
+/// не укорачиваем: если модель вернула лишь заголовок, оставляем полный текст OCR.
 fn merge_ocr_fields(base: &OcrFields, ai: &OcrFields, used_vision: bool) -> OcrFields {
     let choose = |b: &str, a: &str| -> String {
         let b = b.trim();
@@ -1362,11 +1504,22 @@ fn merge_ocr_fields(base: &OcrFields, ai: &OcrFields, used_vision: bool) -> OcrF
     } else {
         String::new()
     };
-    let ai_title_ok = !is_generic_title(&ai.title, &ai.doc_type);
-    let title = if ai_title_ok || base.title.trim().is_empty() {
-        choose(&base.title, &ai.title)
-    } else {
+    let ai_title_ok = meaningful_title(&ai.title, &ai.doc_type);
+    let base_title_ok = meaningful_title(&base.title, &base.doc_type);
+    let title = if used_vision {
+        if ai_title_ok {
+            ai.title.trim().to_string()
+        } else if base_title_ok {
+            base.title.trim().to_string()
+        } else {
+            String::new()
+        }
+    } else if base_title_ok {
         base.title.trim().to_string()
+    } else if ai_title_ok {
+        ai.title.trim().to_string()
+    } else {
+        String::new()
     };
     let ai_text = ai.recognized_text.trim();
     let base_text = base.recognized_text.trim();
@@ -1379,6 +1532,7 @@ fn merge_ocr_fields(base: &OcrFields, ai: &OcrFields, used_vision: bool) -> OcrF
     } else {
         base_text.to_string()
     };
+    let summary = choose(&base.summary, &ai.summary);
     let mut f = OcrFields {
         doc_type: choose(&base.doc_type, &ai.doc_type),
         title,
@@ -1391,10 +1545,18 @@ fn merge_ocr_fields(base: &OcrFields, ai: &OcrFields, used_vision: bool) -> OcrF
         date: choose(&base.date, &ai.date),
         comment: choose(&base.comment, &ai.comment),
         category: choose(&base.category, &ai.category),
+        summary,
         recognized_text,
     };
     if !ai.doc_type.trim().is_empty() && ai.category.trim().is_empty() && f.category.trim().is_empty() {
         f.category = ai.doc_type.trim().to_string();
+    }
+    if f.summary.trim().is_empty() {
+        f.summary = fallback_summary(&f);
+    }
+    f.summary = summary_with_student(&f.summary, &f.student_name);
+    if f.title.trim().is_empty() {
+        f.title = resolve_title(&f);
     }
     f
 }
@@ -1426,6 +1588,7 @@ fn parse_llm_fields(raw: &str) -> (OcrFields, bool) {
                     || !f.school.is_empty()
                     || !f.result.is_empty()
                     || !f.date.is_empty()
+                    || !f.summary.is_empty()
                     || !f.recognized_text.is_empty();
                 return (f, ok);
             }
@@ -1442,6 +1605,7 @@ fn parse_llm_fields(raw: &str) -> (OcrFields, bool) {
                         || !f.school.is_empty()
                         || !f.result.is_empty()
                         || !f.date.is_empty()
+                        || !f.summary.is_empty()
                         || !f.recognized_text.is_empty();
                     return (f, ok);
                 }
@@ -1528,7 +1692,8 @@ struct AnalyzeInput {
 }
 
 /// Распознать документ моделью (vision по фото или текстовая по OCR-тексту),
-/// сохранить поля/метрики и при уверенном совпадении сразу добавить в портфолио.
+/// сохранить поля/метрики и сразу привязать документ к найденному ученику:
+/// добавить в его галерею и портфолио с вердиктом.
 pub async fn analyze_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AnalyzeReq>,
@@ -1645,7 +1810,7 @@ pub async fn analyze_handler(
 
     let mut params = server::merged_params(&state, req.params.as_ref());
     params.temperature = 0.1;
-    params.max_tokens = params.max_tokens.clamp(384, 1536);
+    params.max_tokens = params.max_tokens.clamp(512, 2048);
     params.system_prompt = OCR_SYSTEM_PROMPT.to_string();
     params.example_input = String::new();
     params.example_answer = String::new();
@@ -1814,14 +1979,12 @@ async fn run_analyze(input: AnalyzeInput) -> Response {
             .flatten()
             .map(|name| (sid, name))
     });
-    let confident_match = matched.as_ref().and_then(|m| {
-        if m.confidence >= 0.75 {
-            Some((m.student_id, m.full_name.clone()))
-        } else {
-            None
-        }
-    });
-    let target = explicit_student.or(confident_match);
+    // Автоматически привязываем документ к найденному ученику без порога уверенности:
+    // распознавание должно работать по принципу «сфотографировал — готово».
+    let matched_target = matched
+        .as_ref()
+        .map(|m| (m.student_id, m.full_name.clone()));
+    let target = explicit_student.or(matched_target);
 
     let mut auto_applied = false;
     let mut apply_error: Option<String> = None;
@@ -2293,6 +2456,42 @@ mod tests {
         assert_eq!(f.title, base.title);
         assert_eq!(f.comment, "Награждается Иван Петров");
         assert_eq!(f.recognized_text, text);
+        assert!(f.summary.contains("Грамота"));
+    }
+
+    #[test]
+    fn vision_summary_preferred_and_bad_title_not_taken_from_heuristic() {
+        let base = parse_fields("ПОХВАЛЬНАЯ ГРАМОТА\nучастнице онлайн-курса «Интернет-маркетинг 2.0»\nНестеровой Татьяне\nза успешную презентацию проекта!");
+        let (ai, ok) = parse_llm_fields(
+            r#"{"summary":"Похвальная грамота Татьяне Нестеровой за успешное обучение на онлайн-курсе «Интернет-маркетинг 2.0».","doc_type":"Грамота","title":"ПОХВАЛЬНАЯ ГРАМОТА","student_name":"Нестерова Татьяна","recognized_text":"ПОХВАЛЬНАЯ ГРАМОТА\nучастнице онлайн-курса «Интернет-маркетинг 2.0»\nНестеровой Татьяне\nза успешную презентацию проекта!"}"#,
+        );
+        assert!(ok);
+        let f = merge_ocr_fields(&base, &ai, true);
+        assert!(f.summary.contains("Интернет-маркетинг"));
+        assert_eq!(f.student_name, "Нестерова Татьяна");
+        assert!(!f.title.to_lowercase().contains("презентац"));
+    }
+
+    #[test]
+    fn vision_summary_gets_student_name_if_model_omitted_it() {
+        let base = parse_fields("ГРАМОТА\nНаграждается Иван Петров\nза 1 место в школьной олимпиаде по математике");
+        let (ai, ok) = parse_llm_fields(
+            r#"{"summary":"Грамота ученику за 1 место в школьном конкурсе по математике.","doc_type":"Грамота","title":"Школьная олимпиада по математике","student_name":"Иван Петров","recognized_text":"ГРАМОТА\nНаграждается Иван Петров"}"#,
+        );
+        assert!(ok);
+        let f = merge_ocr_fields(&base, &ai, true);
+        assert!(f.summary.contains("Иван Петров"), "summary: {}", f.summary);
+        assert_eq!(
+            summary_with_student("Грамота Ивану Петрову за победу.", "Иван Петров"),
+            "Грамота Ивану Петрову за победу."
+        );
+    }
+
+    #[test]
+    fn name_token_matching_handles_dative_case() {
+        assert!(name_token_matches("нестеровой", "нестерова"));
+        assert!(name_token_matches("татьяне", "татьяна"));
+        assert!(!name_token_matches("иванов", "петров"));
     }
 
     #[test]
@@ -2303,6 +2502,8 @@ mod tests {
         assert!(p.contains("печати"));
         assert!(!p.contains("Текст OCR"));
         assert!(OCR_SYSTEM_PROMPT.contains("логотип"));
+        assert!(OCR_SYSTEM_PROMPT.contains("summary"));
+        assert!(p.contains("summary"));
     }
 
     #[test]

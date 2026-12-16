@@ -259,13 +259,26 @@ function studentExtras(d) {
       const det = it.details || {};
       const img = det.image_url || det.photo || '';
       const scanId = det.scan_id || null;
+      const summary = det.summary || it.comment || '';
+      const recognized = (det.recognized_text || '').trim();
       const thumb = img
-        ? `<img class="rec-thumb" src="${esc(img)}" alt="Фото документа" title="Открыть скан" ${scanId ? `onclick="openStudentDocument(${scanId})"` : ''}>`
+        ? `<img class="rec-thumb rec-thumb-lg" src="${esc(img)}" alt="Фото документа" title="Открыть документ" ${scanId ? `onclick="openStudentDocument(${scanId})"` : `onclick="window.open(this.src,'_blank','noopener')"`}>`
         : '';
-      return `<div class="list-row">${thumb}
-      <span class="muted">${esc(day10(it.occurred_at))}</span>
-      <span class="grow"><b>${esc(it.title)}</b>${it.comment ? `<span class="muted"> · ${esc(it.comment)}</span>` : ''}</span>
-      ${it.category ? `<span class="tag tag-a">${esc(it.category)}</span>` : ''}${it.level ? `<span class="tag">${esc(it.level)}</span>` : ''}${delBtn(it.id)}</div>`;
+      const tags = [
+        it.category ? `<span class="tag tag-a">${esc(it.category)}</span>` : '',
+        it.level ? `<span class="tag">${esc(it.level)}</span>` : '',
+      ].join('');
+      const textDetails = recognized && recognized !== summary.trim()
+        ? `<details class="rec-details"><summary>Текст документа</summary><div class="ocr-recognized-text">${esc(recognized)}</div></details>`
+        : '';
+      return `<div class="list-row portfolio-row">${thumb}
+      <div class="grow portfolio-body">
+        <div class="portfolio-head"><b>${esc(it.title)}</b>${tags}</div>
+        ${summary ? `<div class="portfolio-summary"><span class="verdict-label">Вердикт ИИ</span>${esc(summary)}</div>` : ''}
+        <div class="muted">${esc(day10(it.occurred_at))}${det.result ? ' · ' + esc(det.result) : ''}${scanId ? ` · <span class="rec-link" onclick="openStudentDocument(${scanId})">открыть документ</span>` : ''}</div>
+        ${textDetails}
+      </div>
+      ${delBtn(it.id)}</div>`;
     }).join('') + '</div>';
   } else html += '<div class="muted">Записей нет.</div>';
   html += '</div>';
@@ -274,7 +287,7 @@ function studentExtras(d) {
   const docs = d.documents || [];
   const canExportDocs = typeof can === 'function' && can('export');
   html += `<div class="sec"><div class="sec-t" style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
-    <span>Документы и фото — ${docs.length}</span>
+    <span>Галерея документов — ${docs.length}</span>
     ${canExportDocs ? `<span style="display:flex;gap:6px;flex-wrap:wrap">
       <button class="b b-sm" onclick="download('/api/v1/export/documents.csv?student_id=${d.summary.id}')">Документы (CSV)</button>
       <button class="b b-sm" onclick="download('/api/v1/export/ocr-images.zip?student_id=${d.summary.id}')">Фото (ZIP)</button>
@@ -283,7 +296,8 @@ function studentExtras(d) {
   if (docs.length) {
     html += `<div class="doc-gallery">` + docs.map((doc) => {
       const f = doc.fields || {};
-      const title = [f.doc_type, f.title].filter((x) => x && String(x).trim()).join(' · ') || doc.original_filename || 'Документ';
+      const title = [f.doc_type, f.title && f.title !== f.doc_type ? f.title : ''].filter((x) => x && String(x).trim()).join(' · ') || doc.original_filename || 'Документ';
+      const summary = f.summary || f.comment || '';
       const tags = [
         doc.auto_applied ? '<span class="tag tag-a">авто</span>' : '',
         doc.applied ? '<span class="tag tag-ok">в портфолио</span>' : '',
@@ -294,6 +308,7 @@ function studentExtras(d) {
         </a>
         <div class="doc-meta">
           <b title="${esc(title)}">${esc(title)}</b>
+          ${summary ? `<div class="doc-summary" title="${esc(summary)}"><span class="verdict-label">Вердикт ИИ</span>${esc(summary)}</div>` : ''}
           <div class="muted">${esc(fmtDate(doc.created_at))}${f.result ? ' · ' + esc(f.result) : ''}</div>
           <div class="doc-tags">${tags}<button class="b b-sm" onclick="openStudentDocument(${doc.id})">Открыть в сканере</button></div>
         </div>

@@ -279,6 +279,25 @@ body.has-topbar nav{top:25px}
 .doc-meta .muted{font-size:11px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .doc-tags{display:flex;align-items:center;gap:4px;flex-wrap:wrap;margin-top:2px}
 .rec-thumb{width:34px;height:34px;object-fit:cover;border:1px solid var(--br1);border-radius:2px;cursor:pointer;flex-shrink:0}
+.rec-thumb-lg{width:64px;height:64px}
+.portfolio-row{align-items:flex-start}
+.portfolio-body{min-width:0;display:flex;flex-direction:column;gap:3px}
+.portfolio-head{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.portfolio-summary{font-size:13px;line-height:1.45;color:var(--t0)}
+.verdict-label{display:inline-block;font-size:10px;line-height:1.5;text-transform:uppercase;letter-spacing:.04em;color:var(--t2);border:1px solid var(--br1);border-radius:2px;padding:0 4px;margin-right:6px;vertical-align:1px}
+.rec-link{color:var(--accent);cursor:pointer}
+.rec-link:hover{text-decoration:underline}
+.rec-details{margin-top:2px}
+.rec-details summary{cursor:pointer;color:var(--t2);font-size:12px}
+.doc-summary{font-size:11px;line-height:1.35;color:var(--t1);display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}
+.b-big{padding:9px 16px;font-size:13px}
+.ocr-advanced summary{cursor:pointer;color:var(--t2);font-size:12px;user-select:none}
+.ocr-advanced summary:hover{color:var(--t0)}
+.ocr-meta{display:flex;gap:4px;flex-wrap:wrap;margin-bottom:8px}
+.ocr-summary-block{border:1px solid var(--br1);background:var(--b2);border-radius:3px;padding:10px 12px}
+.ocr-summary-label{font-size:11px;text-transform:uppercase;letter-spacing:.04em;color:var(--t2);margin-bottom:4px}
+.ocr-summary-text{white-space:pre-wrap;word-break:break-word;line-height:1.5}
+.ocr-history-summary{max-width:520px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 
 /* ── простой режим ── */
 body.simple .adv-only{display:none!important}
@@ -313,6 +332,8 @@ body.simple .panel{box-shadow:none}
   .md,.md-wide{width:100%;max-width:100%;min-height:100%;max-height:none;height:100%;border-radius:0;border:none;padding:14px}
   .md-h{position:sticky;top:0;background:var(--b1);z-index:2;padding:4px 0 10px;margin-top:-4px}
   .ocr-camera-btns .b{flex:1 1 100%;min-height:46px;font-size:13px}
+  .rec-thumb-lg{width:54px;height:54px}
+  .ocr-history-summary{max-width:220px}
   .ocr-preview{max-height:300px}
   .ocr-preview img{max-height:290px}
   .ocr-result-h{flex-direction:column}

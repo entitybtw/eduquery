@@ -6,6 +6,7 @@
 # Данные и модели — они монтируются в контейнер
 data
 models
+work
 *.gguf
 *.gguf.part
 *.db
