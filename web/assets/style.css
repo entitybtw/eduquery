@@ -393,13 +393,13 @@ body.simple .panel{box-shadow:none}
 /* ── выбор акцентного цвета ── */
 .accent-picker{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .accent-swatches{display:flex;gap:7px;flex-wrap:wrap}
-.accent-swatch{width:30px;height:30px;border-radius:50%;border:2px solid var(--br2);cursor:pointer;padding:0;position:relative;transition:transform .1s,border-color .12s;background-clip:padding-box}
-.accent-swatch:hover{transform:scale(1.08);border-color:var(--t1)}
+.accent-swatch{width:30px;height:30px;border-radius:0;border:2px solid var(--br2);cursor:pointer;padding:0;position:relative;transition:transform .1s,border-color .12s;background-clip:padding-box}
+.accent-swatch:hover{transform:scale(1.06);border-color:var(--t1)}
 .accent-swatch.active{border-color:var(--t0);box-shadow:0 0 0 2px var(--b1),0 0 0 4px var(--accent)}
 .accent-swatch.active::after{content:'✓';position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#fff;font-size:14px;font-weight:700;text-shadow:0 1px 2px rgba(0,0,0,.55)}
-.accent-custom{display:flex;align-items:center;gap:8px;font-size:11px;color:var(--t2);cursor:pointer;padding:5px 9px;border:1px solid var(--br1);border-radius:4px;background:var(--b2);white-space:nowrap}
+.accent-custom{display:flex;align-items:center;gap:8px;font-size:11px;color:var(--t2);cursor:pointer;padding:5px 9px;border:1px solid var(--br1);border-radius:0;background:var(--b2);white-space:nowrap}
 .accent-custom:hover{border-color:var(--accent);color:var(--t0)}
-.fg .accent-custom input[type="color"],.accent-custom input[type="color"]{width:34px;height:26px;min-height:26px;padding:0;border:1px solid var(--br2);border-radius:4px;background:transparent;cursor:pointer;appearance:none;-webkit-appearance:none}
+.fg .accent-custom input[type="color"],.accent-custom input[type="color"]{width:34px;height:26px;min-height:26px;padding:0;border:1px solid var(--br2);border-radius:0;background:transparent;cursor:pointer;appearance:none;-webkit-appearance:none}
 .accent-custom input[type="color"]::-webkit-color-swatch-wrapper{padding:0}
-.accent-custom input[type="color"]::-webkit-color-swatch{border:none;border-radius:3px}
-.accent-custom input[type="color"]::-moz-color-swatch{border:none;border-radius:3px}
+.accent-custom input[type="color"]::-webkit-color-swatch{border:none;border-radius:0}
+.accent-custom input[type="color"]::-moz-color-swatch{border:none;border-radius:0}

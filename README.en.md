@@ -38,7 +38,7 @@ llama.cpp running **on your own server**. Student data never leaves your machine
 - Tables in and out: import CSV/JSON, export the table you are looking at.
 - Password login and fictional demo data included.
 
-Current version: **0.5.1**. Detailed documentation is in Russian in [`docs/README.md`](docs/README.md).
+Current version: **0.5.2**. Detailed documentation is in Russian in [`docs/README.md`](docs/README.md).
 
 ## Quick start
 
