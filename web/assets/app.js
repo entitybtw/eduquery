@@ -24,7 +24,7 @@ const state = {
   prevEngineRunning: false,
   prevDl: {},
   theme: localStorage.getItem('eq-theme') || 'dark',
-  accent: localStorage.getItem('eq-accent') || '#aae5a4',
+  accent: localStorage.getItem('eq-accent') || '#7a9db8',
   columns: [],
   columnTemplates: [],
   editColumnId: null,
@@ -269,10 +269,10 @@ function tab(name) {
 // ─────────────────────────────── Тема ───────────────────────────────
 
 const ACCENT_PRESETS = [
-  { name: 'Мятный', color: '#aae5a4' },
-  { name: 'Зелёный', color: '#86d07f' },
-  { name: 'Небесный', color: '#9dbfe0' },
   { name: 'Стальной синий', color: '#7a9db8' },
+  { name: 'Мятный', color: '#aae5a4' },
+  { name: 'Зелёный', color: '#6ba76b' },
+  { name: 'Небесный', color: '#5b8fb9' },
   { name: 'Синий', color: '#2a78d6' },
   { name: 'Индиго', color: '#6366f1' },
   { name: 'Фиолетовый', color: '#8b5cf6' },
@@ -301,7 +301,6 @@ function updateAccentSwatches() {
 function applyAccent(hex) {
   if (!/^#[0-9a-fA-F]{3,8}$/.test(hex)) return;
   document.documentElement.style.setProperty('--accent', hex);
-  document.documentElement.style.setProperty('--ag', hex + '1a');
   localStorage.setItem('eq-accent', hex);
   state.accent = hex;
   const p = $('acPick'); if (p) p.value = hex;

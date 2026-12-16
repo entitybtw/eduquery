@@ -62,4 +62,4 @@ Rust, SQLite и `llama-server` на том же сервере: данные н�
 
 ## Статус
 
-Текущая версия — **0.5.3**. Изменения — в [`CHANGELOG.md`](CHANGELOG.md).
+Текущая версия — **0.5.4**. Изменения — в [`CHANGELOG.md`](CHANGELOG.md).
