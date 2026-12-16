@@ -194,8 +194,6 @@ function applySimpleMode() {
   if (btn) btn.textContent = state.simpleMode ? 'Полный режим' : 'Простой режим';
   const cb = $('setSimple');
   if (cb) cb.checked = !!state.simpleMode;
-  const analyzeTab = document.querySelector('.ntb[data-tab="analyze"]');
-  if (analyzeTab) analyzeTab.textContent = state.simpleMode ? 'Характеристика' : 'Анализ ИИ';
   const kindSel = $('rcKind');
   if (kindSel) {
     let changed = false;
@@ -270,6 +268,35 @@ function tab(name) {
 
 // ─────────────────────────────── Тема ───────────────────────────────
 
+const ACCENT_PRESETS = [
+  { name: 'Стальной синий', color: '#7a9db8' },
+  { name: 'Синий', color: '#2a78d6' },
+  { name: 'Индиго', color: '#6366f1' },
+  { name: 'Фиолетовый', color: '#8b5cf6' },
+  { name: 'Бирюзовый', color: '#149e9e' },
+  { name: 'Зелёный', color: '#2e9d6b' },
+  { name: 'Янтарный', color: '#c28a2c' },
+  { name: 'Оранжевый', color: '#d9773a' },
+  { name: 'Красный', color: '#c45a5a' },
+  { name: 'Розовый', color: '#c25a8a' },
+  { name: 'Графитовый', color: '#6b7280' },
+];
+
+function renderAccentSwatches() {
+  const box = $('accentSwatches');
+  if (!box) return;
+  box.innerHTML = ACCENT_PRESETS.map((p) =>
+    `<button type="button" class="accent-swatch" data-color="${esc(p.color)}" title="${esc(p.name)}" aria-label="${esc(p.name)}" style="background:${esc(p.color)}" onclick="applyAccent('${esc(p.color)}')"></button>`).join('');
+  updateAccentSwatches();
+}
+
+function updateAccentSwatches() {
+  const cur = String(state.accent || '').toLowerCase();
+  document.querySelectorAll('.accent-swatch').forEach((el) => {
+    el.classList.toggle('active', String(el.dataset.color || '').toLowerCase() === cur);
+  });
+}
+
 function applyAccent(hex) {
   if (!/^#[0-9a-fA-F]{3,8}$/.test(hex)) return;
   document.documentElement.style.setProperty('--accent', hex);
@@ -277,6 +304,7 @@ function applyAccent(hex) {
   localStorage.setItem('eq-accent', hex);
   state.accent = hex;
   const p = $('acPick'); if (p) p.value = hex;
+  updateAccentSwatches();
 }
 
 function setTheme(t) {
@@ -2159,6 +2187,7 @@ async function applyColumnTemplate() {
 // ─────────────────────────────── Старт ───────────────────────────────
 
 document.addEventListener('DOMContentLoaded', async () => {
+  renderAccentSwatches();
   applyAccent(state.accent);
   setTheme(state.theme);
   restoreCatalogCache();

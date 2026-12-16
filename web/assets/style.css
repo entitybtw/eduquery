@@ -14,37 +14,45 @@ pre.code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;
 
 /* ── навигация ── */
 nav{border-bottom:1px solid var(--br1);position:sticky;top:0;z-index:20;background:var(--b0)}
-.ni{max-width:1200px;margin:0 auto;padding:0 16px;display:flex;align-items:center;gap:10px;min-height:46px}
-.logo{font-size:1rem;font-weight:700;color:var(--accent);white-space:nowrap;flex-shrink:0}
+.ni{max-width:1400px;margin:0 auto;padding:0 16px;display:flex;align-items:center;gap:10px;min-height:46px}
+.logo{font-size:.98rem;font-weight:700;color:var(--accent);white-space:nowrap;flex-shrink:0}
 .logo span{color:var(--t2)}
-.nt{display:flex;margin:0 auto;gap:0;min-height:46px;min-width:0;flex:1 1 auto;justify-content:flex-start;overflow-x:auto;scrollbar-width:none;-ms-overflow-style:none}
-.nt::-webkit-scrollbar{display:none}
-.ntb{padding:0 12px;min-height:46px;display:flex;align-items:center;font-size:13px;color:var(--t2);cursor:pointer;border-bottom:2px solid transparent;font-weight:500;white-space:nowrap;flex:0 0 auto}
+.nt{display:flex;margin:0 auto;gap:0;min-height:46px;min-width:0;flex:1 1 auto;justify-content:flex-start;flex-wrap:wrap;overflow:visible;height:auto}
+.ntb{padding:0 10px;min-height:46px;display:flex;align-items:center;font-size:12.5px;color:var(--t2);cursor:pointer;border-bottom:2px solid transparent;font-weight:500;white-space:nowrap;flex:0 0 auto}
 .ntb:hover{color:var(--t0)}
 .ntb.a{color:var(--accent);border-bottom-color:var(--accent)}
-.st{display:flex;gap:8px;font-size:12px;color:var(--t2);align-items:center;white-space:nowrap;flex-shrink:0}
+.st{display:flex;gap:7px;font-size:12px;color:var(--t2);align-items:center;white-space:nowrap;flex-shrink:0}
 .st b{color:var(--t0)}
-.st .model-info{max-width:150px;overflow:hidden;text-overflow:ellipsis}
-@media(max-width:1100px){.st .model-info{display:none}.ntb{padding:0 10px;font-size:12px}}
-@media(max-width:700px){#meBox{display:none}}
-@media(max-width:900px){
-  .ni{flex-wrap:wrap;padding:0 10px;gap:6px;row-gap:0;min-height:44px}
-  .logo{font-size:.95rem;margin-right:auto;padding:7px 0}
-  .st{order:2;gap:6px;padding:5px 0}
-  .nt{order:3;flex:1 0 100%;width:100%;min-height:40px;margin:0;padding:0 2px;justify-content:flex-start;border-top:1px solid var(--br1)}
+.st .model-info{max-width:120px;overflow:hidden;text-overflow:ellipsis}
+.st #meBox{max-width:140px;overflow:hidden;text-overflow:ellipsis}
+.st .b{padding:5px 9px}
+@media(max-width:1320px){
+  .ni{flex-wrap:wrap;padding:6px 12px;gap:6px;row-gap:0}
+  .logo{margin-right:auto}
+  .st{order:2;margin-left:auto}
+  .st .model-info{display:none}
+  .nt{order:3;flex:1 0 100%;width:100%;margin:0;padding:0;border-top:1px solid var(--br1);flex-wrap:wrap;justify-content:flex-start}
   .ntb{min-height:40px;height:40px;padding:0 11px;font-size:12px}
 }
+@media(max-width:900px){
+  .st{gap:5px}
+  .st .b{padding:4px 8px;font-size:10.5px}
+  .ntb{padding:0 9px;font-size:11.5px}
+}
+@media(max-width:700px){#meBox{display:none}}
 @media(max-width:480px){
   .logo{font-size:.9rem}
   .st{gap:4px}
   .st .b{padding:4px 7px;font-size:10px}
-  .ntb{padding:0 10px;font-size:11.5px}
+  .ntb{min-height:36px;height:36px;padding:0 8px;font-size:11px}
 }
 @media(max-width:420px){
-  .ni{padding:0 6px;gap:4px}
+  .ni{padding:6px 6px;gap:4px}
   .logo{font-size:.82rem}
   .st{gap:3px}
-  .st .b{padding:4px 5px}
+  .st .b{padding:4px 5px;font-size:10px;min-height:34px}
+  .nt{margin:0 -6px;padding:0 4px}
+  .ntb{min-height:34px;height:34px;padding:0 7px;font-size:10.5px}
 }
 
 /* ── кнопки ── */
@@ -340,8 +348,8 @@ body.simple .panel{box-shadow:none}
   .w{padding:0 10px 44px}
   nav .ni{flex-wrap:wrap;height:auto;min-height:46px;padding:6px 10px;gap:6px}
   nav .logo{font-size:.92rem}
-  .nt{order:3;width:100%;height:auto;margin:0 -10px;padding:0 6px;border-top:1px solid var(--br1);overflow-x:auto;-webkit-overflow-scrolling:touch}
-  .ntb{height:40px;padding:0 11px;font-size:12px;flex-shrink:0}
+  .nt{order:3;width:100%;height:auto;margin:0 -10px;padding:0 4px;border-top:1px solid var(--br1);overflow:visible;flex-wrap:wrap}
+  .ntb{height:40px;min-height:40px;padding:0 11px;font-size:12px;flex-shrink:0}
   .st{gap:5px;margin-left:auto}
   .st .model-info{display:none}
   .st .b{padding:5px 8px;font-size:11px}
@@ -377,6 +385,21 @@ body.simple .panel{box-shadow:none}
   nav .ni{padding:6px 6px;gap:4px}
   nav .logo{font-size:.82rem}
   .st{gap:3px}
-  .st .b{padding:5px 5px;font-size:10px;min-height:34px}
+  .st .b{padding:4px 5px;font-size:10px;min-height:34px}
   .nt{margin:0 -6px;padding:0 4px}
+  .ntb{height:34px;min-height:34px;padding:0 7px;font-size:10.5px}
 }
+
+/* ── выбор акцентного цвета ── */
+.accent-picker{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.accent-swatches{display:flex;gap:7px;flex-wrap:wrap}
+.accent-swatch{width:30px;height:30px;border-radius:50%;border:2px solid var(--br2);cursor:pointer;padding:0;position:relative;transition:transform .1s,border-color .12s;background-clip:padding-box}
+.accent-swatch:hover{transform:scale(1.08);border-color:var(--t1)}
+.accent-swatch.active{border-color:var(--t0);box-shadow:0 0 0 2px var(--b1),0 0 0 4px var(--accent)}
+.accent-swatch.active::after{content:'✓';position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:#fff;font-size:14px;font-weight:700;text-shadow:0 1px 2px rgba(0,0,0,.55)}
+.accent-custom{display:flex;align-items:center;gap:8px;font-size:11px;color:var(--t2);cursor:pointer;padding:5px 9px;border:1px solid var(--br1);border-radius:4px;background:var(--b2);white-space:nowrap}
+.accent-custom:hover{border-color:var(--accent);color:var(--t0)}
+.fg .accent-custom input[type="color"],.accent-custom input[type="color"]{width:34px;height:26px;min-height:26px;padding:0;border:1px solid var(--br2);border-radius:4px;background:transparent;cursor:pointer;appearance:none;-webkit-appearance:none}
+.accent-custom input[type="color"]::-webkit-color-swatch-wrapper{padding:0}
+.accent-custom input[type="color"]::-webkit-color-swatch{border:none;border-radius:3px}
+.accent-custom input[type="color"]::-moz-color-swatch{border:none;border-radius:3px}

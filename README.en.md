@@ -19,8 +19,8 @@ llama.cpp running **on your own server**. Student data never leaves your machine
 - **Custom table columns:** text, number, date and select fields; column templates for portfolio
   and contacts.
 - **Simple mode** and a mobile-friendly UI are on by default for everyday work: students, grades,
-  certificate scanning, official characteristic and settings; nutrition and complex sections are
-  hidden, and the header switch opens full mode.
+  certificate scanning, AI analysis and characteristic, settings; nutrition and complex sections
+  are hidden, and the header switch opens full mode.
 - **Model statistics are collected automatically:** every AI call writes metrics to
   `usage_metrics`; administrators see the summary by model, source and recent calls in Settings.
 - Journal data beyond grades: **absences with reasons, portfolio (certificates, awards, thanks),
@@ -38,7 +38,7 @@ llama.cpp running **on your own server**. Student data never leaves your machine
 - Tables in and out: import CSV/JSON, export the table you are looking at.
 - Password login and fictional demo data included.
 
-Current version: **0.5.0**. Detailed documentation is in Russian in [`docs/README.md`](docs/README.md).
+Current version: **0.5.1**. Detailed documentation is in Russian in [`docs/README.md`](docs/README.md).
 
 ## Quick start
 
@@ -202,13 +202,14 @@ how to treat absences, portfolio levels, behaviour and meals and forbids inventi
 - **Simple mode** is enabled by default for everyone — an ordinary user does not need to deal with
   models, benchmarks and complex statistics. The header has a **"Full mode"** switch; the choice is
   stored in the browser.
-- Simple mode keeps **Students**, **Scan**, **Characteristic** and **Settings**: the students table
+- Simple mode keeps **Students**, **Scan**, **AI analysis** and **Settings**: the students table
   is simplified (student, class, average grade, portfolio), with a compact summary above it, an
   "Add student" button, grades and portfolio. Overview, statistics, benchmarks, models, users,
   import/export, columns, **nutrition**, **behaviour**, absences and extra record types are hidden.
   Full mode brings everything back.
-- The **"Characteristic"** tab in simple mode contains only the official characteristic: student
-  selector, "Profile and family", "Download .txt", "Copy text" and generation.
+- The **"AI analysis"** tab is available in simple mode too: student review, comparison of two
+  students, free-form question and the official characteristic with "Profile and family",
+  "Download .txt" and "Copy text" buttons.
 - In the student profile, family details are entered in clear fields: mother, father, siblings,
   upbringing/living conditions and an extra free-text note; they appear in the card, AI context and
   official characteristic.

@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Электронный Завуч</title>
-<meta name="app-version" content="0.5.0">
+<meta name="app-version" content="0.5.1">
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/assets/style.css">
 </head>
@@ -295,14 +295,14 @@
         <button class="b" data-perm="export" onclick="exportUrl('analyses.csv')">Скачать историю анализов (CSV)</button>
       </div>
       <div class="grid2">
-        <div class="panel adv-only">
+        <div class="panel">
           <h3>Разбор ученика</h3>
           <div class="fg"><label>Ученик</label><select id="anStudent"></select></div>
           <div class="fg"><label>Особый фокус (необязательно)</label><input id="anFocus" placeholder="например: подготовка к экзамену"></div>
           <button class="b b-p" onclick="analyzeStudent()">Сгенерировать разбор</button>
           <div class="hint">В промпт попадает вся статистика ученика: предметы, оценки, динамика по месяцам, последние работы.</div>
         </div>
-        <div class="panel adv-only">
+        <div class="panel">
           <h3>Сравнение двух учеников</h3>
           <div class="fg"><label>Ученик A</label><select id="anA"></select></div>
           <div class="fg"><label>Ученик B</label><select id="anB"></select></div>
@@ -324,7 +324,7 @@
         <div class="hint">Документ по официальной структуре: общие сведения, семья и быт, успеваемость, интересы, особенности характера, отношения, внешний вид, семейное воспитание, профилактический учёт, подпись и дата. Для раздела «Семья» заполните профиль ученика — поля «Мать», «Отец», «Братья и сёстры», «Условия воспитания». Примеры из «Настроек» задают стиль, но не подменяют факты.</div>
         <div id="chOutput" class="output"></div>
       </div>
-      <div class="panel adv-only">
+      <div class="panel">
         <div class="panel-h">
           <h3>Свободный вопрос по ученику</h3>
         </div>
@@ -333,7 +333,7 @@
         <button class="b b-p" onclick="askQuestion()">Спросить</button>
         <div id="fqAnswer" class="output"></div>
       </div>
-      <div class="panel adv-only">
+      <div class="panel">
         <h3>Результат</h3>
         <div id="anOutput" class="output"></div>
       </div>
@@ -536,7 +536,15 @@
       <div class="panel">
         <h3>Интерфейс</h3>
         <div class="form-grid">
-          <div class="fg"><label>Акцентный цвет</label><input type="color" id="acPick" oninput="applyAccent(this.value)"></div>
+          <div class="fg"><label>Акцентный цвет</label>
+            <div class="accent-picker">
+              <div class="accent-swatches" id="accentSwatches"></div>
+              <label class="accent-custom" title="Выбрать свой цвет">
+                <input type="color" id="acPick" oninput="applyAccent(this.value)">
+                <span>Свой цвет</span>
+              </label>
+            </div>
+          </div>
           <div class="fg"><label>Тема</label>
             <select id="themeSel" onchange="setTheme(this.value)">
               <option value="dark">Тёмная</option>
