@@ -142,6 +142,7 @@ fn build_router(state: Arc<AppState>) -> Router {
             "/api/v1/ocr/scans/{id}",
             get(ocr::scan_detail_handler).delete(ocr::delete_scan_handler),
         )
+        .route("/api/v1/ocr/scans/{id}/verdict", post(ocr::update_verdict_handler))
         .route("/api/v1/ocr/scans/{id}/image", get(ocr::image_handler))
         .route("/api/v1/ocr/results/{id}/rating", post(ocr::rate_result_handler))
         .route("/api/v1/params", get(get_params).post(save_params))

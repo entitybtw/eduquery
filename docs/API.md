@@ -131,6 +131,7 @@ POST   /api/v1/ocr/apply                  # добавить в портфоли
 GET    /api/v1/ocr/history                # история сканов
 GET    /api/v1/ocr/model-stats            # статистика распознавания по моделям
 GET    /api/v1/ocr/scans/{id}             # скан и результаты моделей
+POST   /api/v1/ocr/scans/{id}/verdict     # {"summary":"…"} изменить вердикт (право import)
 DELETE /api/v1/ocr/scans/{id}             # удалить скан и результаты (право import)
 GET    /api/v1/ocr/scans/{id}/image       # изображение скана
 POST   /api/v1/ocr/results/{id}/rating    # {"rating":1..5}, 0 — сброс (право import)
@@ -283,6 +284,11 @@ POST   /api/v1/ocr/results/{id}/rating    # {"rating":1..5}, 0 — сброс (�
 `/ocr/history` → `{"scans":[…]}` (последние 100): `id`, `created_at`, `original_filename`,
 `ocr_text_preview`, `fields`, `student_id`, `student_name`, `applied`, `auto_applied`,
 `last_model_id`, `status`, `results_total`, `results_ok`, `avg_agreement`, `has_image`.
+
+`POST /api/v1/ocr/scans/{id}/verdict` (право `import`) принимает `{"summary":"новый вердикт"}` и
+обновляет `summary` в `fields_json` скана, в использованном результате модели и в записи
+портфолио (`comment` и `details.summary`), если скан уже применён. Пустой вердикт → `400`.
+Ответ: `{"status":"ok","scan_id":1,"summary":"…","activity_id":512}`.
 
 `GET /api/v1/ocr/scans/{id}` → `{"scan":{…},"results":[…]}`; `scan` содержит `id`, `created_at`,
 `updated_at`, `original_filename`, `image_url`, `mime`, `size_bytes`, `ocr_text`, `fields`,

@@ -1659,6 +1659,8 @@ const OCR_SYSTEM_PROMPT: &str = "\
 Ты распознаёшь грамоты, дипломы, сертификаты, благодарности и другие документы об успехах ученика \
 и составляешь подробный вердикт по документу для портфолио ученика. \
 Если передано изображение — анализируй само изображение целиком: расположение и порядок текстовых блоков, заголовки, рамки, шрифты, логотипы, эмблемы, гербы, печати, штампы, подписи и даты. \
+Документ может быть повёрнут на 90 или 180 градусов, вверх ногами или слегка наклонён — мысленно разверни его и читай текст в правильном логическом порядке; повёрнутый документ всё равно нужно полностью распознать. \
+Печати, штампы, подписи и рукописные пометки могут перекрывать часть текста: читай текст под печатью по видимым фрагментам и смыслу, восстанавливай закрытые слова, не пропускай строки из-за печати и отделяй текст документа от текста печати и штампа. \
 Определяй тип документа и организацию/школу в том числе по логотипу, эмблеме и печатям, а не только по отдельным словам. \
 Если передан только текст OCR — он может быть частичным и с ошибками; восстанови документ по смыслу. \
 Отвечай ТОЛЬКО одним JSON-объектом без пояснений и без markdown. \
@@ -1685,8 +1687,10 @@ fn build_ocr_vision_prompt() -> String {
     String::from(
         "На изображении — документ ученика (грамота, диплом, сертификат, благодарность или другой). \
 Самостоятельно прочитай изображение: определи расположение и порядок блоков, заголовки, логотип/эмблему/герб, печати, штампы, подписи и даты. \
+Если документ повёрнут на 90 или 180 градусов, вверх ногами или наклонён — мысленно разверни его и прочитай все строки в правильном порядке. \
+Если текст перекрыт печатью, штампом или подписью — прочитай его по видимым частям и восстанови по смыслу, не пропуская закрытые слова и строки. \
 По оформлению и логотипу пойми, какой это документ и какая организация/школа его выдала. \
-Верни JSON со всеми ключами из системной инструкции: в summary — подробный связный вердикт на 3–5 предложений (тип документа, организация, ФИО ученика в именительном падеже с правильным родом, класс/группа, событие, результат, предмет, уровень, дата), в title — название события/конкурса/курса, в recognized_text — полный текст документа в логическом порядке. \
+Верни JSON со всеми ключами из системной инструкции: в summary — подробный связный вердикт на 3–5 предложений (тип документа, организация, ФИО ученика в именительном падеже с правильным родом, класс/группа, событие, результат, предмет, уровень, дата), в title — название события/конкурса/курса, в recognized_text — полный текст документа в логическом порядке (включая текст под печатью и повёрнутые/наклонённые строки). \
 Не пересказывай документ вместо распознавания: поля должны опираться на текст и реквизиты документа.",
     )
 }
@@ -2641,6 +2645,115 @@ pub fn scan_detail_response(state: &AppState, scan_id: i64) -> Response {
     Json(json!({"scan": scan, "results": results})).into_response()
 }
 
+#[derive(Deserialize)]
+pub struct VerdictReq {
+    #[serde(default)]
+    pub summary: String,
+}
+
+/// Отредактировать вердикт нейросети у скана и обновить запись портфолио, если она создана.
+pub async fn update_verdict_handler(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+    Json(req): Json<VerdictReq>,
+) -> Response {
+    let summary = req.summary.trim().to_string();
+    if summary.is_empty() {
+        return err("вердикт не может быть пустым", StatusCode::BAD_REQUEST);
+    }
+    if summary.chars().count() > 4000 {
+        return err("вердикт слишком длинный (максимум 4000 символов)", StatusCode::BAD_REQUEST);
+    }
+    let conn = state.db.conn();
+    let row: Option<(String, Option<i64>)> = match conn
+        .query_row(
+            "SELECT fields_json, applied_activity_id FROM ocr_scans WHERE id = ?1",
+            params![id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+    {
+        Ok(v) => v,
+        Err(e) => return err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    let Some((fields_raw, applied_activity_id)) = row else {
+        return err("скан не найден", StatusCode::NOT_FOUND);
+    };
+    let mut fields: OcrFields = serde_json::from_str(&fields_raw).unwrap_or_default();
+    fields.summary = summary.clone();
+    let fields_json = serde_json::to_string(&fields).unwrap_or_else(|_| "{}".into());
+    if let Err(e) = conn.execute(
+        "UPDATE ocr_scans SET fields_json = ?1, updated_at = datetime('now') WHERE id = ?2",
+        params![fields_json, id],
+    ) {
+        return err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    // Обновляем поля использованного результата модели, чтобы подробности скана не расходились с вердиктом.
+    let used_results: Vec<(i64, String)> = match conn.prepare(
+        "SELECT id, fields_json FROM ocr_model_results WHERE scan_id = ?1 AND used = 1",
+    ) {
+        Ok(mut stmt) => match stmt.query_map(params![id], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+        }) {
+            Ok(rows) => rows.filter_map(|x| x.ok()).collect(),
+            Err(_) => Vec::new(),
+        },
+        Err(_) => Vec::new(),
+    };
+    for (rid, raw) in used_results {
+        if let Ok(mut obj) = serde_json::from_str::<Value>(&raw) {
+            if let Some(map) = obj.as_object_mut() {
+                map.insert("summary".into(), json!(summary));
+                if let Ok(updated) = serde_json::to_string(&obj) {
+                    let _ = conn.execute(
+                        "UPDATE ocr_model_results SET fields_json = ?1 WHERE id = ?2",
+                        params![updated, rid],
+                    );
+                }
+            }
+        }
+    }
+
+    // Если скан уже добавлен в портфолио — обновляем комментарий и details.summary.
+    let mut updated_activity = None;
+    if let Some(aid) = applied_activity_id {
+        let details_raw: Option<String> = conn
+            .query_row(
+                "SELECT details FROM activities WHERE id = ?1",
+                params![aid],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        if let Some(raw) = details_raw {
+            let mut details: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+            if let Some(map) = details.as_object_mut() {
+                map.insert("summary".into(), json!(summary));
+            }
+            let details_json = serde_json::to_string(&details).unwrap_or_else(|_| "{}".into());
+            if conn
+                .execute(
+                    "UPDATE activities SET comment = ?1, details = ?2 WHERE id = ?3",
+                    params![summary, details_json, aid],
+                )
+                .is_ok()
+            {
+                updated_activity = Some(aid);
+            }
+        }
+    }
+
+    Json(json!({
+        "status": "ok",
+        "scan_id": id,
+        "summary": summary,
+        "activity_id": updated_activity,
+    }))
+    .into_response()
+}
+
 pub async fn scan_detail_handler(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
@@ -2999,9 +3112,14 @@ mod tests {
         assert!(p.contains("логотип"));
         assert!(p.contains("расположение"));
         assert!(p.contains("печати"));
+        assert!(p.contains("повёрнут"));
+        assert!(p.contains("90 или 180"));
+        assert!(p.contains("перекрыт печатью"));
         assert!(!p.contains("Текст OCR"));
         assert!(OCR_SYSTEM_PROMPT.contains("логотип"));
         assert!(OCR_SYSTEM_PROMPT.contains("summary"));
+        assert!(OCR_SYSTEM_PROMPT.contains("повёрнут"));
+        assert!(OCR_SYSTEM_PROMPT.contains("Печати"));
         assert!(p.contains("summary"));
     }
 

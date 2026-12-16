@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Электронный Завуч</title>
-<meta name="app-version" content="0.5.5">
+<meta name="app-version" content="0.6.0">
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/assets/style.css">
 </head>
@@ -242,8 +242,16 @@
           <div id="ocrAiSummary" class="notice" style="display:none"></div>
           <div id="ocrResultMeta" class="ocr-meta"></div>
           <div class="ocr-summary-block">
-            <div class="ocr-summary-label">Вердикт нейросети</div>
+            <div class="ocr-summary-head">
+              <div class="ocr-summary-label">Вердикт нейросети</div>
+              <div class="ocr-summary-actions">
+                <button class="b b-sm" id="ocrEditSummaryBtn" data-perm="import" onclick="startEditOcrSummary()">Редактировать</button>
+                <button class="b b-sm b-p" id="ocrSaveSummaryBtn" data-perm="import" style="display:none" onclick="saveOcrSummary()">Сохранить</button>
+                <button class="b b-sm" id="ocrCancelSummaryBtn" data-perm="import" style="display:none" onclick="cancelEditOcrSummary()">Отмена</button>
+              </div>
+            </div>
             <div id="ocrResultSummary" class="ocr-summary-text"></div>
+            <textarea id="ocrResultSummaryEdit" class="ocr-summary-edit" rows="4" style="display:none" placeholder="Отредактируйте вердикт…"></textarea>
           </div>
           <details class="ocr-advanced" style="margin-top:8px">
             <summary>Текст документа</summary>

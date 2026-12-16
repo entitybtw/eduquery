@@ -611,3 +611,10 @@ body{background:var(--b0);color:var(--t0)}
 .fg label.accent-custom input[type="color"]::-webkit-color-swatch-wrapper{padding:0}
 .fg label.accent-custom input[type="color"]::-webkit-color-swatch{border:none;border-radius:4px}
 .fg label.accent-custom input[type="color"]::-moz-color-swatch{border:none;border-radius:4px}
+
+/* ── редактирование вердикта нейросети ── */
+.ocr-summary-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:6px;flex-wrap:wrap}
+.ocr-summary-head .ocr-summary-label{margin-bottom:0}
+.ocr-summary-actions{display:flex;gap:6px;flex-wrap:wrap}
+.ocr-summary-edit{width:100%;min-height:96px;padding:8px 10px;background:var(--b2);border:1px solid var(--accent-border);border-radius:var(--radius-sm);color:var(--t0);font-size:13px;line-height:1.5;font-family:inherit;resize:vertical}
+.ocr-summary-edit:focus{outline:none;box-shadow:0 0 0 2px var(--ag)}

@@ -18,6 +18,8 @@ const ocr = {
   appliedStudentId: null,
   appliedStudentName: null,
   createdStudentName: null,
+  editingSummary: false,
+  summaryBeforeEdit: '',
 };
 
 const OCR_FIELD_ORDER = [
@@ -158,6 +160,110 @@ function ocrUpdateApplyUi() {
   }
 }
 
+function ocrUpdateVerdictUi() {
+  const editBtn = ocrEl('ocrEditSummaryBtn');
+  const saveBtn = ocrEl('ocrSaveSummaryBtn');
+  const cancelBtn = ocrEl('ocrCancelSummaryBtn');
+  const view = ocrEl('ocrResultSummary');
+  const area = ocrEl('ocrResultSummaryEdit');
+  if (!editBtn) return;
+  const canEdit = typeof can === 'function' && can('import') && !!ocr.scanId;
+  if (!canEdit) {
+    editBtn.style.display = 'none';
+    if (saveBtn) saveBtn.style.display = 'none';
+    if (cancelBtn) cancelBtn.style.display = 'none';
+    if (view) view.style.display = '';
+    if (area) area.style.display = 'none';
+    ocr.editingSummary = false;
+    return;
+  }
+  if (ocr.editingSummary) {
+    editBtn.style.display = 'none';
+    if (saveBtn) {
+      saveBtn.style.display = '';
+      saveBtn.disabled = !!ocr.applying;
+      saveBtn.textContent = ocr.applying ? 'Сохраняю…' : 'Сохранить';
+    }
+    if (cancelBtn) { cancelBtn.style.display = ''; cancelBtn.disabled = !!ocr.applying; }
+    if (view) view.style.display = 'none';
+    if (area) area.style.display = '';
+  } else {
+    editBtn.style.display = '';
+    editBtn.disabled = !!ocr.applying;
+    if (saveBtn) saveBtn.style.display = 'none';
+    if (cancelBtn) cancelBtn.style.display = 'none';
+    if (view) view.style.display = '';
+    if (area) area.style.display = 'none';
+  }
+}
+
+function startEditOcrSummary() {
+  if (!ocr.scanId) return;
+  const view = ocrEl('ocrResultSummary');
+  const area = ocrEl('ocrResultSummaryEdit');
+  ocr.summaryBeforeEdit = view ? (view.textContent || '') : '';
+  if (area) {
+    area.value = ocr.summaryBeforeEdit;
+    area.style.height = 'auto';
+    area.style.height = Math.min(220, Math.max(96, area.scrollHeight || 96)) + 'px';
+  }
+  ocr.editingSummary = true;
+  ocrUpdateVerdictUi();
+  if (area) { area.focus(); try { area.setSelectionRange(area.value.length, area.value.length); } catch { /* ignore */ } }
+}
+
+function cancelEditOcrSummary() {
+  const area = ocrEl('ocrResultSummaryEdit');
+  if (area) area.value = ocr.summaryBeforeEdit;
+  ocr.editingSummary = false;
+  ocrUpdateVerdictUi();
+}
+
+async function saveOcrSummary() {
+  if (ocr.applying) return;
+  const area = ocrEl('ocrResultSummaryEdit');
+  const summary = area ? area.value.trim() : '';
+  if (!summary) { toast('Вердикт не может быть пустым', 'err'); if (area) area.focus(); return; }
+  if (!ocr.scanId) { toast('Сначала откройте скан', 'err'); return; }
+  ocr.applying = true;
+  ocrUpdateVerdictUi();
+  ocrUpdateApplyUi();
+  try {
+    const r = await api(`/api/v1/ocr/scans/${ocr.scanId}/verdict`, { method: 'POST', body: { summary } });
+    ocr.editingSummary = false;
+    const saved = (r && r.summary) || summary;
+    if (ocr.currentScan) {
+      ocr.currentScan.fields = ocr.currentScan.fields || {};
+      ocr.currentScan.fields.summary = saved;
+    }
+    let filled = false;
+    try {
+      const d = await api('/api/v1/ocr/scans/' + ocr.scanId);
+      const scan = d.scan || d;
+      ocr.currentScan = scan;
+      ocr.results = d.results || ocr.results;
+      ocrFillResult(scan, null, {});
+      renderOcrResults(ocr.results, scan);
+      filled = true;
+    } catch { /* обновим карточку локально ниже */ }
+    if (!filled) {
+      const view = ocrEl('ocrResultSummary');
+      if (view) view.textContent = saved;
+      if (area) area.value = saved;
+      ocrUpdateVerdictUi();
+    }
+    toast('Вердикт сохранён', 'ok');
+    await loadOcrHistory();
+    if ((ocr.currentScan && ocr.currentScan.applied) || ocr.applied) loadStudents();
+  } catch (e) {
+    toast('Ошибка сохранения вердикта: ' + e.message, 'err');
+  } finally {
+    ocr.applying = false;
+    ocrUpdateVerdictUi();
+    ocrUpdateApplyUi();
+  }
+}
+
 function ocrResetResult(opts = {}) {
   ocr.scanId = null;
   ocr.parserFields = null;
@@ -170,12 +276,16 @@ function ocrResetResult(opts = {}) {
   ocr.appliedStudentId = null;
   ocr.appliedStudentName = null;
   ocr.createdStudentName = null;
+  ocr.editingSummary = false;
+  ocr.summaryBeforeEdit = '';
   const card = ocrEl('ocrResultCard');
   if (card) card.style.display = 'none';
   ocrSetNotice('');
   ['ocrNewName', 'ocrNewGroup', 'ocrNewSchool'].forEach((id) => ocrSetVal(id, ''));
   const cmsg = ocrEl('ocrCreateMsg');
   if (cmsg) { cmsg.textContent = ''; cmsg.className = 'output'; }
+  const summaryEdit = ocrEl('ocrResultSummaryEdit');
+  if (summaryEdit) { summaryEdit.value = ''; summaryEdit.style.display = 'none'; }
   const sum = ocrEl('ocrResultSummary');
   if (sum) sum.textContent = '';
   const meta = ocrEl('ocrResultMeta');
@@ -188,6 +298,7 @@ function ocrResetResult(opts = {}) {
   if (msg) { msg.textContent = ''; msg.className = 'output'; }
   renderOcrResults([], null);
   ocrUpdateApplyUi();
+  ocrUpdateVerdictUi();
   if (!opts.keepText) ocrSetVal('ocrText', '');
   if (!opts.keepPreview) {
     const wrap = ocrEl('ocrPreviewWrap');
@@ -215,8 +326,11 @@ function ocrFillResult(scan, analysis, opts = {}) {
     (analysis && (analysis.recognized_text || analysis.text)) || '').trim();
 
   card.style.display = '';
+  ocr.editingSummary = false;
   const sumEl = ocrEl('ocrResultSummary');
   if (sumEl) sumEl.textContent = summary || 'Модель не смогла составить вердикт — попробуйте другую модель или добавьте фото чётче.';
+  const sumEdit = ocrEl('ocrResultSummaryEdit');
+  if (sumEdit) { sumEdit.value = summary || ''; sumEdit.style.display = 'none'; }
   const aiText = ocrEl('ocrAiText');
   if (aiText) aiText.textContent = recognized || 'Текст документа не распознан.';
   const meta = ocrEl('ocrResultMeta');
@@ -287,6 +401,7 @@ function ocrFillResult(scan, analysis, opts = {}) {
       : '';
   }
   ocrUpdateApplyUi();
+  ocrUpdateVerdictUi();
 }
 
 async function loadOcrStatus() {
@@ -352,17 +467,95 @@ async function loadOcrModels() {
   }
 }
 
-function handleOcrFile(input) {
+function ocrLoadImageElement(url) {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error('не удалось открыть изображение'));
+    img.src = url;
+  });
+}
+
+/**
+ * Подготовить фото документа перед загрузкой: применить EXIF-поворот, чтобы телефонное фото
+ * не легло боком, при необходимости развернуть альбомный кадр в вертикальный и уменьшить
+ * слишком большие снимки. Возвращает уже ориентированный файл для распознавания и портфолио.
+ */
+async function prepareOcrImage(file, forcePortrait) {
+  const fallback = { file, name: (file && file.name) || 'photo.jpg' };
+  if (!file || !/^image\//.test(file.type || '') || typeof document === 'undefined') return fallback;
+  let source = null;
+  let sourceUrl = null;
+  try {
+    if (typeof createImageBitmap === 'function') {
+      try {
+        source = await createImageBitmap(file, { imageOrientation: 'from-image' });
+      } catch {
+        try { source = await createImageBitmap(file); } catch { source = null; }
+      }
+    }
+    if (!source) {
+      sourceUrl = URL.createObjectURL(file);
+      source = await ocrLoadImageElement(sourceUrl);
+    }
+    const w = source.naturalWidth || source.width || 0;
+    const h = source.naturalHeight || source.height || 0;
+    if (!w || !h) return fallback;
+    const maxSide = 2048;
+    const scale = Math.min(1, maxSide / Math.max(w, h));
+    const sw = Math.max(1, Math.round(w * scale));
+    const sh = Math.max(1, Math.round(h * scale));
+    const rotate = !!forcePortrait && sw > sh;
+    const cw = rotate ? sh : sw;
+    const ch = rotate ? sw : sh;
+    const canvas = document.createElement('canvas');
+    canvas.width = cw;
+    canvas.height = ch;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return fallback;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    if (rotate) {
+      ctx.translate(cw / 2, ch / 2);
+      ctx.rotate(Math.PI / 2);
+      ctx.drawImage(source, -sw / 2, -sh / 2, sw, sh);
+    } else {
+      ctx.drawImage(source, 0, 0, sw, sh);
+    }
+    const type = file.type === 'image/png' ? 'image/png' : 'image/jpeg';
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, type, 0.92));
+    if (!blob) return fallback;
+    const base = ((file.name || 'photo').replace(/\.[^.]+$/, '')) || 'photo';
+    const name = `${base}.${type === 'image/png' ? 'png' : 'jpg'}`;
+    return { file: blob, name };
+  } catch {
+    return fallback;
+  } finally {
+    if (source && typeof source.close === 'function') { try { source.close(); } catch { /* ignore */ } }
+    if (sourceUrl) URL.revokeObjectURL(sourceUrl);
+  }
+}
+
+async function handleOcrFile(input) {
   const file = input && input.files && input.files[0];
   if (!file) return;
   input.value = '';
-  if (ocr.previewUrl) URL.revokeObjectURL(ocr.previewUrl);
-  ocr.previewUrl = URL.createObjectURL(file);
-  ocrRenderPreview(ocr.previewUrl);
-  ocrResetResult({ keepPreview: true });
+  ocrResetResult({ keepPreview: false });
   const hint = ocrEl('ocrMatchHint');
-  if (hint) { hint.style.color = ''; hint.textContent = 'Распознаю документ…'; }
-  ocrRecognizeFile(file);
+  if (hint) { hint.style.color = ''; hint.textContent = 'Готовлю фото…'; }
+  const ua = navigator.userAgent || '';
+  const mobile = (window.matchMedia && (
+    window.matchMedia('(pointer: coarse)').matches ||
+    window.matchMedia('(max-width: 820px)').matches
+  )) || /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+  const forcePortrait = (input && input.id === 'ocrCameraInput') || !!mobile;
+  let prepared = { file, name: file.name || 'photo.jpg' };
+  try { prepared = await prepareOcrImage(file, forcePortrait); } catch { /* загрузим как есть */ }
+  if (ocr.previewUrl) URL.revokeObjectURL(ocr.previewUrl);
+  ocr.previewUrl = URL.createObjectURL(prepared.file);
+  ocrRenderPreview(ocr.previewUrl);
+  if (hint) hint.textContent = 'Распознаю документ…';
+  ocrRecognizeFile(prepared.file, prepared.name);
 }
 
 function ocrParseJsonResponse(r, raw) {
@@ -373,10 +566,10 @@ function ocrParseJsonResponse(r, raw) {
   return data || {};
 }
 
-async function ocrRecognizeFile(file) {
+async function ocrRecognizeFile(file, filename) {
   const hint = ocrEl('ocrMatchHint');
   const fd = new FormData();
-  fd.append('file', file, file.name || 'photo.jpg');
+  fd.append('file', file, filename || file.name || 'photo.jpg');
   try {
     const r = await fetch('/api/v1/ocr/recognize', { method: 'POST', body: fd });
     if (r.status === 401) { showLogin(); throw new Error('сессия истекла'); }
@@ -558,6 +751,7 @@ async function applyOcr() {
   } finally {
     ocr.applying = false;
     ocrUpdateApplyUi();
+    ocrUpdateVerdictUi();
   }
 }
 
@@ -611,6 +805,7 @@ async function createStudentAndApplyOcr() {
   } finally {
     ocr.applying = false;
     ocrUpdateApplyUi();
+    ocrUpdateVerdictUi();
   }
 }
 

@@ -38,7 +38,7 @@ llama.cpp running **on your own server**. Student data never leaves your machine
 - Tables in and out: import CSV/JSON, export the table you are looking at.
 - Password login and fictional demo data included.
 
-Current version: **0.5.5**. Detailed documentation is in Russian in [`docs/README.md`](docs/README.md).
+Current version: **0.6.0**. Detailed documentation is in Russian in [`docs/README.md`](docs/README.md).
 
 ## Quick start
 
@@ -128,9 +128,11 @@ the document text manually.
   verdict on the document (3–5 sentences: document type, organisation, student's full name in the
   nominative case, group, event, result, subject, level and date), determines a meaningful
   event/contest/course title and the remaining fields, and returns fields and the full recognised
-  text. OCR text is not passed to the vision model so it reads the photo on its own. Without a
-  vision model the OCR text is used as a partial hint for a text model. The result is stored in
-  `ocr_model_results` and metrics go to `usage_metrics` with `source="ocr_scan"`.
+  text. A document rotated by 90°/180° or tilted is mentally straightened by the model, and text
+  under a seal, stamp or signature is read from visible fragments and reconstructed. OCR text is
+  not passed to the vision model so it reads the photo on its own. Without a vision model the OCR
+  text is used as a partial hint for a text model. The result is stored in `ocr_model_results` and
+  metrics go to `usage_metrics` with `source="ocr_scan"`.
 - The flow is as simple as possible: take a photo — the model identifies the student, writes a
   verdict and immediately attaches the document to the student's gallery and portfolio. There is no
   checkbox, no "check the data" step and no confirmation; no confidence threshold is required. The
@@ -141,6 +143,11 @@ the document text manually.
   in the database yet, the "Student not in the database? Create a new one" form (full name, group,
   school) creates the student with the name in the nominative case and attaches the document to
   their gallery and portfolio immediately.
+- Before upload the photo's EXIF orientation is applied, and landscape photos from mobile devices
+  and the camera are rotated to a readable portrait orientation — the document reaches recognition,
+  gallery and portfolio already upright.
+- **The AI verdict is editable** right in the document card: click "Edit", change the text and
+  save — the scan and the student's portfolio record are updated.
 - The portfolio record gets `details.source = "ocr"`, the verdict/summary (`comment` and
   `details.summary`), title, result, photo, recognised text and a link to the scan. The simplified
   `POST /api/v1/ocr/apply` accepts only `scan_id` and `student_id` and takes fields and summary
