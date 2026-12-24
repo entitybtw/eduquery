@@ -20,9 +20,11 @@ use crate::analysis;
 use crate::admin_api;
 use crate::auth::{self, Auth};
 use crate::bench::{self, BenchState};
+use crate::characteristic::{self, CharacteristicDoc, CharacteristicMeta};
 use crate::columns;
 use crate::db::Db;
 use crate::doc_text;
+use crate::docx;
 use crate::llm::{ChatMessage, Engine, GenOutput, GenParams};
 use crate::models::{self, ModelRecord, ModelStore};
 use crate::ocr;
@@ -114,6 +116,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/analyze/overview", post(analyze_overview))
         .route("/api/v1/analyze/ask", post(analyze_ask))
         .route("/api/v1/analyze/characteristic", post(analyze_characteristic))
+        .route("/api/v1/analyze/characteristic/docx", post(characteristic_docx))
         // ── бенчмарки ──
         .route("/api/v1/benchmarks", get(bench::list_benchmarks).post(bench::start_benchmark))
         .route("/api/v1/benchmarks/status", get(bench::bench_status))
@@ -983,7 +986,11 @@ async fn save_params(
 }
 
 async fn get_characteristic_example(State(state): State<Arc<AppState>>) -> Response {
-    Json(json!({"text": analysis::characteristic_example(&state.db)})).into_response()
+    Json(json!({
+        "text": analysis::characteristic_example(&state.db),
+        "header": analysis::characteristic_header(&state.db),
+    }))
+    .into_response()
 }
 
 fn default_true() -> bool {
@@ -997,6 +1004,9 @@ struct CharacteristicExampleReq {
     /// Обезличивать ли текст перед сохранением (по умолчанию — да).
     #[serde(default = "default_true")]
     anonymize: bool,
+    /// Шапка организации; если не передана, выделяется из текста примера.
+    #[serde(default)]
+    header: Option<String>,
 }
 
 /// Разобрать текстовый флаг multipart-формы: «0», «false», «no», «off» — выключено.
@@ -1012,6 +1022,7 @@ fn save_characteristic_example_text(
     state: &AppState,
     raw: &str,
     anonymize: bool,
+    header_override: Option<&str>,
 ) -> Result<Value, (StatusCode, String)> {
     let raw = raw.trim();
     if raw.is_empty() {
@@ -1020,6 +1031,12 @@ fn save_characteristic_example_text(
             "вставьте текст примера характеристики".to_string(),
         ));
     }
+    // Шапку организации берём из исходного текста до обезличивания: это
+    // реквизиты учреждения, которые должны переноситься в готовый документ.
+    let extracted_header = characteristic::extract_header_from_example(raw);
+    let header = header_override
+        .map(|h| h.trim().to_string())
+        .unwrap_or(extracted_header);
     let (text, replacements, name_replacements, birth_date_replacements, address_replacements) =
         if anonymize {
             let result = crate::anonymize::anonymize(raw);
@@ -1048,9 +1065,19 @@ fn save_characteristic_example_text(
                 format!("ошибка сохранения примера: {e}"),
             )
         })?;
+    state
+        .db
+        .set_setting("characteristic_header", &header)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("ошибка сохранения шапки: {e}"),
+            )
+        })?;
     Ok(json!({
         "status": "ok",
         "text": text,
+        "header": header,
         "anonymized": anonymize,
         "replacements": replacements,
         "name_replacements": name_replacements,
@@ -1064,7 +1091,7 @@ async fn save_characteristic_example(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CharacteristicExampleReq>,
 ) -> Response {
-    match save_characteristic_example_text(&state, &req.text, req.anonymize) {
+    match save_characteristic_example_text(&state, &req.text, req.anonymize, req.header.as_deref()) {
         Ok(v) => Json(v).into_response(),
         Err((code, msg)) => json_err(&msg, code),
     }
@@ -1077,6 +1104,7 @@ async fn save_characteristic_example_document(
 ) -> Response {
     let mut uploaded: Option<(String, Vec<u8>)> = None;
     let mut anonymize: Option<bool> = None;
+    let mut header: Option<String> = None;
     loop {
         match multipart.next_field().await {
             Ok(Some(field)) => {
@@ -1084,6 +1112,12 @@ async fn save_characteristic_example_document(
                 if name == "anonymize" {
                     if let Ok(v) = field.text().await {
                         anonymize = Some(parse_bool_flag(&v));
+                    }
+                    continue;
+                }
+                if name == "header" {
+                    if let Ok(v) = field.text().await {
+                        header = Some(v);
                     }
                     continue;
                 }
@@ -1136,7 +1170,7 @@ async fn save_characteristic_example_document(
         Err(msg) => return json_err(&msg, StatusCode::BAD_REQUEST),
     };
     let do_anonymize = anonymize.unwrap_or(true);
-    match save_characteristic_example_text(&state, &extracted, do_anonymize) {
+    match save_characteristic_example_text(&state, &extracted, do_anonymize, header.as_deref()) {
         Ok(mut v) => {
             if let Some(obj) = v.as_object_mut() {
                 obj.insert("source".to_string(), json!(file_name));
@@ -1149,7 +1183,10 @@ async fn save_characteristic_example_document(
 
 async fn delete_characteristic_example(State(state): State<Arc<AppState>>) -> Response {
     match state.db.delete_setting("characteristic_example") {
-        Ok(()) => Json(json!({"status": "ok"})).into_response(),
+        Ok(()) => {
+            let _ = state.db.delete_setting("characteristic_header");
+            Json(json!({"status": "ok"})).into_response()
+        }
         Err(e) => json_err(
             &format!("ошибка удаления примера: {e}"),
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1426,7 +1463,7 @@ async fn analyze_student(
         system: None,
         params: req.params,
     };
-    run_analysis(state, gen, Some(req.student_id), "student", None).await
+    run_analysis(state, gen, Some(req.student_id), "student", None, None).await
 }
 
 #[derive(Deserialize)]
@@ -1463,7 +1500,7 @@ async fn analyze_compare(
         system: None,
         params: req.params,
     };
-    run_analysis(state, gen, None, "compare", None).await
+    run_analysis(state, gen, None, "compare", None, None).await
 }
 
 #[derive(Deserialize)]
@@ -1497,7 +1534,7 @@ async fn analyze_ask(
         system: None,
         params: req.params,
     };
-    run_analysis(state, gen, Some(req.student_id), "ask", None).await
+    run_analysis(state, gen, Some(req.student_id), "ask", None, None).await
 }
 
 #[derive(Deserialize)]
@@ -1509,16 +1546,22 @@ struct AnalyzeCharacteristicReq {
     params: Option<Value>,
 }
 
-/// Официальная характеристика ученика: отдельный промпт и структура документа.
+/// Официальная характеристика ученика: отдельный системный промпт,
+/// few-shot пример и детерминированная сборка полного документа.
 async fn analyze_characteristic(
     State(state): State<Arc<AppState>>,
     Json(req): Json<AnalyzeCharacteristicReq>,
 ) -> Response {
-    let context = match analysis::build_student_context(&state.db, req.student_id) {
-        Ok(c) => c,
+    let detail = match students::get_student(&state.db, req.student_id) {
+        Ok(Some(d)) => d,
+        Ok(None) => return json_err("ученик не найден", StatusCode::BAD_REQUEST),
         Err(e) => return json_err(&format!("{e}"), StatusCode::BAD_REQUEST),
     };
+    let context = analysis::render_characteristic_context(&detail);
     let prompt = analysis::build_characteristic_prompt(&context);
+    let meta = CharacteristicMeta::from_detail(&detail);
+    let header = analysis::characteristic_header(&state.db);
+    let doc = CharacteristicDoc::new(meta, &header);
 
     let gen = GenRequest {
         model_id: req.model_id,
@@ -1527,11 +1570,49 @@ async fn analyze_characteristic(
             content: prompt,
         }],
         prompt: None,
-        system: None,
+        system: Some(analysis::CHARACTERISTIC_SYSTEM_PROMPT.to_string()),
         params: req.params,
     };
-    let example = analysis::characteristic_example_messages(&state.db);
-    run_analysis(state, gen, Some(req.student_id), "characteristic", example).await
+    run_analysis(
+        state,
+        gen,
+        Some(req.student_id),
+        "characteristic",
+        None,
+        Some(doc),
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct CharacteristicDocxReq {
+    #[serde(default)]
+    text: String,
+}
+
+/// Отдать готовый текст характеристики в виде документа Word (.docx).
+async fn characteristic_docx(Json(req): Json<CharacteristicDocxReq>) -> Response {
+    let text = req.text.trim();
+    if text.is_empty() {
+        return json_err("сначала сгенерируйте характеристику", StatusCode::BAD_REQUEST);
+    }
+    if text.chars().count() > doc_text::MAX_DOCUMENT_CHARS + 20_000 {
+        return json_err("слишком длинный текст характеристики", StatusCode::BAD_REQUEST);
+    }
+    let bytes = docx::build_docx(text);
+    let mut res = bytes.into_response();
+    let headers = res.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        HeaderValue::from_static("attachment; filename=\"characteristic.docx\""),
+    );
+    res
 }
 
 #[derive(Deserialize)]
@@ -1598,7 +1679,7 @@ async fn analyze_overview(
         system: None,
         params: req.params,
     };
-    run_analysis(state, gen, None, "overview", None).await
+    run_analysis(state, gen, None, "overview", None, None).await
 }
 
 /// Общая обёртка запуска анализа + сохранение в БД.
@@ -1608,12 +1689,19 @@ async fn run_analysis(
     student_id: Option<i64>,
     source: &'static str,
     example_override: Option<(String, String)>,
+    doc: Option<CharacteristicDoc>,
 ) -> Response {
     let path = match resolve_model_path(&state, gen.model_id.as_deref()) {
         Ok(p) => p,
         Err(e) => return json_err(&e, StatusCode::BAD_REQUEST),
     };
-    let params = merged_params(&state, gen.params.as_ref());
+    let mut params = merged_params(&state, gen.params.as_ref());
+    if source == "characteristic" {
+        // Официальный документ не должен «фантазировать»: на малых моделях
+        // снижаем температуру, чтобы факты брались из данных, а не из примера.
+        params.temperature = params.temperature.min(0.4);
+        params.top_p = params.top_p.min(0.9);
+    }
     let msgs = build_messages_with_example(&gen, &params, example_override.as_ref());
     let engine = state.engine.clone();
     let model = path.clone();
@@ -1630,7 +1718,10 @@ async fn run_analysis(
 
     keepalive(async move {
         match engine.generate(&model, &msgs, &params).await {
-            Ok(out) => {
+            Ok(mut out) => {
+                if let Some(doc) = doc {
+                    out.text = doc.assemble(&out.text);
+                }
                 record_usage(&state2.db, &model_id, source, &out);
                 if let Some(sid) = student_id {
                     let _ = state2.db.conn().execute(

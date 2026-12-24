@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
 use crate::analysis;
+use crate::characteristic::{CharacteristicDoc, CharacteristicMeta};
 use crate::llm::{ChatMessage, GenParams};
 use crate::server::{
     compose_messages, merged_params, record_usage, record_usage_error, sanitize_id, AppState,
@@ -127,7 +128,7 @@ pub async fn start_benchmark(
     }
 
     // Задача и подпись запуска.
-    let (prompt, default_title) = match mode {
+    let (prompt, default_title, doc): (String, String, Option<CharacteristicDoc>) = match mode {
         "student" => {
             let Some(sid) = req.student_id else {
                 return bench_err("не выбран ученик", StatusCode::BAD_REQUEST);
@@ -144,24 +145,26 @@ pub async fn start_benchmark(
             (
                 analysis::build_report_prompt(&context, None),
                 format!("Разбор ученика: {name}"),
+                None,
             )
         }
         "characteristic" => {
             let Some(sid) = req.student_id else {
                 return bench_err("не выбран ученик", StatusCode::BAD_REQUEST);
             };
-            let context = match analysis::build_student_context(&state.db, sid) {
-                Ok(c) => c,
+            let detail = match students::get_student(&state.db, sid) {
+                Ok(Some(d)) => d,
+                Ok(None) => return bench_err("ученик не найден", StatusCode::BAD_REQUEST),
                 Err(e) => return bench_err(format!("{e}"), StatusCode::BAD_REQUEST),
             };
-            let name = students::get_student(&state.db, sid)
-                .ok()
-                .flatten()
-                .map(|d| d.summary.full_name)
-                .unwrap_or_else(|| format!("ученик #{sid}"));
+            let context = analysis::render_characteristic_context(&detail);
+            let name = detail.summary.full_name.clone();
+            let meta = CharacteristicMeta::from_detail(&detail);
+            let header = analysis::characteristic_header(&state.db);
             (
                 analysis::build_characteristic_prompt(&context),
                 format!("Характеристика: {name}"),
+                Some(CharacteristicDoc::new(meta, &header)),
             )
         }
         _ => {
@@ -170,41 +173,38 @@ pub async fn start_benchmark(
                 return bench_err("пустой запрос", StatusCode::BAD_REQUEST);
             }
             let short: String = p.chars().take(70).collect();
-            (p, format!("Свой запрос: {short}"))
+            (p, format!("Свой запрос: {short}"), None)
         }
     };
 
     // Параметры: сохранённые настройки + переопределения из запроса.
     let mut params = merged_params(&state, req.params.as_ref());
+    if mode == "characteristic" {
+        params.temperature = params.temperature.min(0.4);
+        params.top_p = params.top_p.min(0.9);
+    }
     let system = req
         .system_prompt
         .as_ref()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| {
-            if params.system_prompt.trim().is_empty() {
+            if mode == "characteristic" {
+                analysis::CHARACTERISTIC_SYSTEM_PROMPT.to_string()
+            } else if params.system_prompt.trim().is_empty() {
                 analysis::DEFAULT_SYSTEM_PROMPT.to_string()
             } else {
                 params.system_prompt.clone()
             }
         });
-    let (example_input, example_answer) =
-        if mode == "characteristic" && req.example_input.is_none() && req.example_answer.is_none() {
-            if let Some((input, answer)) = analysis::characteristic_example_messages(&state.db) {
-                (input, answer)
-            } else {
-                (params.example_input.clone(), params.example_answer.clone())
-            }
-        } else {
-            (
-                req.example_input
-                    .clone()
-                    .unwrap_or_else(|| params.example_input.clone()),
-                req.example_answer
-                    .clone()
-                    .unwrap_or_else(|| params.example_answer.clone()),
-            )
-        };
+    let (example_input, example_answer) = (
+        req.example_input
+            .clone()
+            .unwrap_or_else(|| params.example_input.clone()),
+        req.example_answer
+            .clone()
+            .unwrap_or_else(|| params.example_answer.clone()),
+    );
     let example_input = example_input.trim().to_string();
     let example_answer = example_answer.trim().to_string();
     params.system_prompt = system.clone();
@@ -271,7 +271,7 @@ pub async fn start_benchmark(
 
     let state2 = state.clone();
     tokio::spawn(async move {
-        run_benchmark(state2, run_id, models, messages, params).await;
+        run_benchmark(state2, run_id, models, messages, params, doc).await;
     });
 
     Json(json!({"status": "started", "id": run_id})).into_response()
@@ -283,6 +283,7 @@ async fn run_benchmark(
     models: Vec<(String, String, std::path::PathBuf)>,
     messages: Vec<ChatMessage>,
     params: GenParams,
+    doc: Option<CharacteristicDoc>,
 ) {
     // Если задача паникует или её прервут, флаг «выполняется» нельзя оставлять
     // навсегда: иначе новые запуски будут получать 409 до перезапуска сервера.
@@ -326,7 +327,10 @@ async fn run_benchmark(
             .ok();
 
         match state.engine.generate(&path, &messages, &params).await {
-            Ok(out) => {
+            Ok(mut out) => {
+                if let Some(doc) = &doc {
+                    out.text = doc.assemble(&out.text);
+                }
                 record_usage(&state.db, &id, "benchmark", &out);
                 if let Some(rid) = result_id {
                     let _ = state.db.conn().execute(
@@ -1009,15 +1013,9 @@ pub async fn regenerate_result(
     let Some((run_id, model_id, model_name, status, prompt, system, mut ex_in, mut ex_out, params_json, mode)) = row else {
         return bench_err("результат не найден", StatusCode::NOT_FOUND);
     };
-    if mode == "characteristic" && ex_in.trim().is_empty() && ex_out.trim().is_empty() {
-        if let Some((input, answer)) = analysis::characteristic_example_messages(&state.db) {
-            ex_in = input;
-            ex_out = answer;
-            let _ = state.db.conn().execute(
-                "UPDATE benchmark_runs SET example_input = ?1, example_answer = ?2 WHERE id = ?3",
-                rusqlite::params![ex_in, ex_out, run_id],
-            );
-        }
+    if mode == "characteristic" {
+        ex_in.clear();
+        ex_out.clear();
     }
     if status == "running" {
         return bench_err("ответ уже генерируется — дождитесь окончания", StatusCode::CONFLICT);
@@ -1042,6 +1040,35 @@ pub async fn regenerate_result(
         p.example_answer = ex_out.clone();
         p
     });
+    let system = if mode == "characteristic"
+        && (system.trim().is_empty()
+            || system.trim() == analysis::DEFAULT_SYSTEM_PROMPT.trim())
+    {
+        analysis::CHARACTERISTIC_SYSTEM_PROMPT.to_string()
+    } else {
+        system
+    };
+    let doc = if mode == "characteristic" {
+        let sid: Option<i64> = state
+            .db
+            .conn()
+            .query_row(
+                "SELECT student_id FROM benchmark_runs WHERE id = ?1",
+                rusqlite::params![run_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        sid.and_then(|sid| students::get_student(&state.db, sid).ok().flatten())
+            .map(|d| {
+                let meta = CharacteristicMeta::from_detail(&d);
+                let header = analysis::characteristic_header(&state.db);
+                CharacteristicDoc::new(meta, &header)
+            })
+    } else {
+        None
+    };
     let messages = compose_messages(
         &system,
         &ex_in,
@@ -1069,7 +1096,7 @@ pub async fn regenerate_result(
     }
     let state2 = state.clone();
     tokio::spawn(async move {
-        run_regeneration(state2, id, model_id, model_name, path, messages, params).await;
+        run_regeneration(state2, id, model_id, model_name, path, messages, params, doc).await;
     });
     Json(json!({"status": "started", "result_id": id, "run_id": run_id})).into_response()
 }
@@ -1082,6 +1109,7 @@ async fn run_regeneration(
     path: std::path::PathBuf,
     messages: Vec<ChatMessage>,
     params: GenParams,
+    doc: Option<CharacteristicDoc>,
 ) {
     struct Guard {
         state: Arc<AppState>,
@@ -1101,7 +1129,10 @@ async fn run_regeneration(
     let _guard = Guard { state: state.clone(), result_id };
 
     match state.engine.generate(&path, &messages, &params).await {
-        Ok(out) => {
+        Ok(mut out) => {
+            if let Some(doc) = &doc {
+                out.text = doc.assemble(&out.text);
+            }
             record_usage(&state.db, &model_id, "benchmark", &out);
             let _ = state.db.conn().execute(
                 "UPDATE benchmark_results SET status = 'ok', answer = ?1, error = '',

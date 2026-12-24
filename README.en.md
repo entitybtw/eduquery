@@ -28,13 +28,15 @@ llama.cpp running **on your own server**. Student data never leaves your machine
 - Student profile: **class, subject groups** (e.g. "English — Group 1", "Computer Science —
   Group 2"), **school, date of birth, address and family background**; subject groups, family
   and custom details appear in the table, student card, search, import/export and AI context.
-- **Official characteristic** with a separate document prompt and a separate **few-shot example**
-  field that is never mixed into the system prompt. In Settings you can paste an example of a
-  finished characteristic or attach a whole document (DOCX, ODT, RTF, HTML, TXT and others); the
-  server extracts the text, strips personal data by default (Russian full names, initials,
-  patronymics and surnames become `[ФИО]`, birth dates `[ДАТА РОЖДЕНИЯ]`, street addresses
+- **Official characteristic** as a finished document: organisation header from Settings, title,
+  coherent official text based on the student's data, director and class teacher signature lines and
+  date; downloadable as **DOCX** and TXT, with a paper-like preview. In Settings you can paste an
+  example of a finished characteristic or attach a whole document (DOCX, ODT, RTF, HTML, TXT and
+  others); the server extracts the text, strips personal data by default (Russian full names,
+  initials, patronymics and surnames become `[ФИО]`, birth dates `[ДАТА РОЖДЕНИЯ]`, street addresses
   `[АДРЕС]`; organisations, classes and ordinary event dates stay intact), and you can turn
-  anonymisation off. The example is used as a few-shot pair without replacing the student's facts.
+  anonymisation off. The organisation header is extracted before anonymisation and carried into the
+  finished document (and can be edited separately).
 - **Benchmarks and model priority:** compare installed models on one student review,
   characteristic or custom prompt; answers side by side, speed, tokens, stars, answer regeneration,
   an automatic model ranking by ratings with a recommended model, and CSV export.
@@ -44,7 +46,7 @@ llama.cpp running **on your own server**. Student data never leaves your machine
 - Tables in and out: import CSV/JSON, export the table you are looking at.
 - Password login and fictional demo data included.
 
-Current version: **0.7.1**. Detailed documentation is in Russian in [`docs/README.md`](docs/README.md).
+Current version: **0.7.2**. Detailed documentation is in Russian in [`docs/README.md`](docs/README.md).
 
 ## Quick start
 
@@ -191,8 +193,9 @@ the document text manually.
   document (DOCX, ODT, RTF, HTML, TXT, MD, etc.): the server extracts the text and, unless you
   disable anonymisation, replaces personal data (full names, initials, patronymics and surnames →
   `[ФИО]`, birth dates → `[ДАТА РОЖДЕНИЯ]`, street with house/apartment → `[АДРЕС]`; organisations,
-  classes and ordinary event dates stay intact). The sample is stored for generation style and
-  structure.
+  classes and ordinary event dates stay intact). The organisation header is extracted separately
+  (and can be edited) and carried into the finished document; the example itself is not sent to the
+  model as few-shot, the official style and structure come from the built-in template.
 
 ### Model priority
 
@@ -230,7 +233,7 @@ how to treat absences, portfolio levels, behaviour and meals and forbids inventi
   Full mode brings everything back.
 - The **"AI analysis"** tab is available in simple mode too: student review, comparison of two
   students, free-form question and the official characteristic with "Profile and family",
-  "Download .txt" and "Copy text" buttons.
+  "Download .docx", "Download .txt" and "Copy text" buttons.
 - In the student profile, family details are entered in clear fields: mother, father, siblings,
   upbringing/living conditions and an extra free-text note; they appear in the card, AI context and
   official characteristic.
@@ -352,9 +355,10 @@ GET/POST /api/v1/users               PUT/DELETE /api/v1/users/{id}      (permiss
 GET  /api/v1/export/students.csv?q=&group=&sort=   /activities.csv   /analyses.csv   (permission: export)
 GET  /api/v1/export/documents.csv?student_id=&q=&group=   /ocr-images.zip?…   (permission: export)
 GET  /api/v1/usage/stats             model usage statistics (permission: models)
-GET  /api/v1/characteristic-example  official characteristic example (permission: view)
-POST/DELETE /api/v1/characteristic-example   save (anonymises by default, anonymize=false keeps text)/delete (permission: models)
+GET  /api/v1/characteristic-example  official characteristic example and header (permission: view)
+POST/DELETE /api/v1/characteristic-example   save (anonymises by default, anonymize=false keeps text, optional header)/delete (permission: models)
 POST /api/v1/characteristic-example/document  upload a document (DOCX, ODT, RTF, TXT…) as an example (permission: models)
+POST /api/v1/analyze/characteristic/docx      download the finished characteristic as DOCX (permission: analyze)
 GET  /api/v1/import/template.csv     POST /api/v1/students/{id}/records     DELETE /api/v1/records/{id}   (permission: import)
 GET  /api/v1/stats?group=            data for the Statistics tab
 GET  /api/v1/engine/status           POST /api/v1/engine/install        (install: models)
@@ -407,7 +411,8 @@ Requires Rust ≥ 1.80. Layout: `src/llm.rs` — llama-server management, `src/s
 and permissions, `src/models.rs` — catalog and downloads, `src/bench.rs` — benchmarks and usage
 journal, `src/ocr.rs` — OCR, vision recognition, parsing and document application, `src/anonymize.rs` —
 deterministic anonymisation for the characteristic example, `src/doc_text.rs` — text extraction from
-uploaded documents, `src/columns.rs` — custom columns,
+uploaded documents, `src/characteristic.rs` — header extraction, answer cleanup and document
+assembly, `src/docx.rs` — DOCX generation, `src/columns.rs` — custom columns,
 `src/users.rs` / `auth.rs` — accounts, permissions, limits and sessions, `src/admin_api.rs` —
 users, CSV and ZIP export, model usage statistics, engine, `src/students.rs` / `analysis.rs` / `labels.rs` — data, Russian labels
 and prompts, `web/assets/app.js`, `stats.js`, `ocr.js` — client logic and scanning, `web/` — the UI.

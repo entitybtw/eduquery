@@ -401,6 +401,7 @@ POST /api/v1/analyze/compare
 POST /api/v1/analyze/overview
 POST /api/v1/analyze/ask
 POST /api/v1/analyze/characteristic
+POST /api/v1/analyze/characteristic/docx
 GET  /api/v1/params
 POST /api/v1/params
 ```
@@ -455,48 +456,68 @@ POST /api/v1/params
 | `/analyze/compare` | `{"a":1,"b":2,"model_id":"…","params":{…}}` |
 | `/analyze/overview` | `{"model_id":"…","params":{…}}` |
 | `/analyze/ask` | `{"student_id":1,"question":"…","model_id":"…","params":{…}}` |
-| `/analyze/characteristic` | `{"student_id":1,"model_id":"…","params":{…}}` (добавляется сохранённый пример характеристики, если он есть) |
+| `/analyze/characteristic` | `{"student_id":1,"model_id":"…","params":{…}}` |
 
 Все анализаторы требуют `analyze` и возвращают тот же объект, что `generate`. Результаты с
 `student_id` сохраняются в `analyses`; каждая успешная генерация пишет `usage_metrics`.
-`/analyze/characteristic` дополнительно передаёт сохранённый обезличенный пример официальной
-характеристики отдельной few-shot парой (приоритет над `example_input`/`example_answer`).
+
+`/analyze/characteristic` — отдельный сценарий: системная инструкция
+`CHARACTERISTIC_SYSTEM_PROMPT`, компактный контекст `render_characteristic_context`, ограничение
+`temperature <= 0.4` и `top_p <= 0.9`; пример характеристики и общие `example_input`/`example_answer`
+модели не передаются. Модель пишет только основную часть, а `text` в ответе — уже полный
+документ: шапка организации из настройки `characteristic_header` (или выделенная из примера),
+заголовок, очищенный ответ модели, подписи директора и классного руководителя и дата.
+
+`POST /api/v1/analyze/characteristic/docx` (право `analyze`) принимает `{"text":"…"}` — готовый
+текст характеристики (как `text` из предыдущего ответа) — и возвращает файл DOCX
+(`Content-Type: application/vnd.openxmlformats-officedocument.wordprocessingml.document`,
+`Content-Disposition: attachment; filename="characteristic.docx"`). Оформление: Times New Roman,
+шапка и заголовок по центру, основной текст по ширине с красной строкой, подписи слева. Пустой
+текст — `400`.
 
 ## Пример официальной характеристики
 
 ```
 GET    /api/v1/characteristic-example             # право view
-POST   /api/v1/characteristic-example             # право models, JSON {"text":"…","anonymize":true}
-POST   /api/v1/characteristic-example/document    # право models, multipart: file, anonymize
+POST   /api/v1/characteristic-example             # право models, JSON {"text":"…","anonymize":true,"header":"…"}
+POST   /api/v1/characteristic-example/document    # право models, multipart: file, anonymize, header
 DELETE /api/v1/characteristic-example             # право models
 ```
 
-`GET` возвращает `{"text": "…"}` — сохранённый пример или пустую строку.
-`POST` принимает образец готовой характеристики в поле `text` и по умолчанию (`anonymize: true`)
-вырезает на сервере персональные данные: русские ФИО в разных падежах и родах, инициалы,
+`GET` возвращает `{"text":"…","header":"…"}` — сохранённый пример и шапку организации (или
+пустые строки). `header` — реквизиты учреждения до строки «Характеристика» из исходного примера;
+она не обезличивается, хранится в настройке `characteristic_header` и переносится в готовый
+документ. Если настройка не сохранена, шапка вычисляется из сохранённого примера.
+
+`POST` принимает образец готовой характеристики в поле `text`, необязательное поле `header`
+(если не передано, шапка выделяется из текста до обезличивания) и `anonymize` (по умолчанию
+`true`). При обезличивании сервер заменяет русские ФИО в разных падежах и родах, инициалы,
 отчества и фамилии → `[ФИО]`; даты рождения при явном маркере (`дата рождения`, `родился/родилась`,
 `года рождения`, `г.р.`) → `[ДАТА РОЖДЕНИЯ]`; улицу с домом/квартирой → `[АДРЕС]`. Названия
 организаций, классы вида `8В`, обычные даты событий и слова не затрагиваются. С `anonymize: false`
 текст сохраняется как есть (в ответе `"anonymized": false`). Результат сохраняется в настройке
-`characteristic_example`; ответ:
+`characteristic_example`, шапка — в `characteristic_header`; ответ:
 
 ```json
 {"status": "ok", "text": "Характеристика на [ФИО], ученика 7А класса…",
+ "header": "УПРАВЛЕНИЕ ОБРАЗОВАНИЯ ГОРОДА ПРИМЕРСКА\n…",
  "anonymized": true, "replacements": 3,
  "name_replacements": 2, "birth_date_replacements": 1, "address_replacements": 0}
 ```
 
 `POST /api/v1/characteristic-example/document` принимает `multipart/form-data`: поле `file` —
 документ целиком (DOCX, ODT, RTF, HTML, TXT, MD, CSV, JSON, XML и др. текстовые форматы в
-UTF-8, UTF-16 или Windows-1251, до 25 МБ), необязательное поле `anonymize` (`true` по
-умолчанию). Сервер извлекает текст, применяет то же обезличивание и сохранение, а в ответ
-добавляет `"source": "<имя файла>"`; в ответе также `anonymized` и разбивка замен. Старый `.doc`
-и PDF не поддерживаются (`400` с подсказкой пересохранить документ), слишком большой файл — `413`,
-пустой документ или файл без текста — `400`.
+UTF-8, UTF-16 или Windows-1251, до 25 МБ), необязательные поля `anonymize` (`true` по
+умолчанию) и `header` (если не передан, шапка выделяется из извлечённого текста). Сервер
+извлекает текст, применяет то же обезличивание и сохранение, а в ответ добавляет
+`"source": "<имя файла>"`; в ответе также `text`, `header`, `anonymized` и разбивка замен.
+Старый `.doc` и PDF не поддерживаются (`400` с подсказкой пересохранить документ), слишком
+большой файл — `413`, пустой документ или файл без текста — `400`.
 
-Пустой текст — `400`. `DELETE` удаляет сохранённый пример (`{"status": "ok"}`), после чего
-характеристика генерируется без него. Пример используется только в `/analyze/characteristic` и
-бенчмарке с режимом `characteristic`.
+Пустой текст — `400`. `DELETE` удаляет сохранённый пример и шапку (`{"status": "ok"}`), после
+чего характеристика собирается без шапки. Сохранённый пример **не передаётся модели как
+few-shot** (малые модели копируют его факты); стиль и структуру задаёт встроенная инструкция
+характеристики, а из примера берётся только шапка организации.
 
 ## Бенчмарки
 
@@ -529,10 +550,11 @@ GET    /api/v1/benchmarks/export.csv
 
 `mode`: `student` (полный разбор), `characteristic` (официальная характеристика), `custom`
 (свой `prompt`). Если `system_prompt` / `example_*` не переданы, берутся сохранённые настройки.
-Для `characteristic` без явного `example_input`/`example_answer` подставляется сохранённый
-обезличенный пример официальной характеристики; отправленные примеры сохраняются в
-`benchmark_runs`. Один запуск — до 12 моделей, только установленные файлы. Второй одновременный
-запуск — `409`.
+Для `characteristic` используется отдельная системная инструкция `CHARACTERISTIC_SYSTEM_PROMPT`,
+компактный контекст и та же сборка полного документа (шапка, заголовок, подписи, дата), что и в
+`/analyze/characteristic`; `temperature` ограничивается до `0.4`, `top_p` — до `0.9`, а примеры
+`example_input`/`example_answer` очищаются и модели не отправляются. Один запуск — до 12
+моделей, только установленные файлы. Второй одновременный запуск — `409`.
 
 `GET /api/v1/benchmarks` возвращает:
 
@@ -577,9 +599,11 @@ GET    /api/v1/benchmarks/export.csv
 `POST /api/v1/benchmarks/results/{id}/regenerate` запускает повторную генерацию одного ответа в
 фоне (одновременно допустима одна перегенерация; во время неё ответ имеет статус `running`,
 старая оценка сбрасывается). Используются промпт, системная инструкция и примеры из
-сохранённого запуска (для `characteristic` — тот пример, что был при запуске). После завершения
-обновляются ответ, метрики, `regenerations`, `updated_at`, а вызов пишется в `usage_metrics` с
-`source="benchmark"`. Оценка обновляет `rating` и сразу учитывается в `models_priority`.
+сохранённого запуска; для `characteristic` пустая или общая системная инструкция заменяется на
+`CHARACTERISTIC_SYSTEM_PROMPT`, примеры очищаются, а документ собирается заново по текущим
+данным ученика и шапке организации. После завершения обновляются ответ, метрики, `regenerations`,
+`updated_at`, а вызов пишется в `usage_metrics` с `source="benchmark"`. Оценка обновляет `rating`
+и сразу учитывается в `models_priority`.
 
 ## Пользователи, настройки и статистика моделей
 

@@ -1619,6 +1619,8 @@ async function loadCharacteristicExample() {
   try {
     const r = await api('/api/v1/characteristic-example');
     el.value = r.text || '';
+    const hdr = $('ceHeader');
+    if (hdr) hdr.value = r.header || '';
   } catch (e) {
     const msg = $('ceMsg');
     if (msg) {
@@ -1642,8 +1644,11 @@ async function saveCharacteristicExample() {
   if (!ceConfirmNoAnonymize()) return;
   const anonymize = ceAnonymize();
   try {
-    const r = await api('/api/v1/characteristic-example', { method: 'POST', body: { text, anonymize } });
+    const headerEl = $('ceHeader');
+    const header = headerEl ? headerEl.value.trim() : '';
+    const r = await api('/api/v1/characteristic-example', { method: 'POST', body: { text, anonymize, header } });
     if (el) el.value = r.text || '';
+    if (headerEl) headerEl.value = r.header || '';
     if (msg) {
       msg.className = 'output';
       msg.innerHTML = r.anonymized === false
@@ -1680,6 +1685,8 @@ async function uploadCharacteristicDocument(input) {
     const r = await api('/api/v1/characteristic-example/document', { method: 'POST', body: form });
     const el = $('ceText');
     if (el) el.value = r.text || '';
+    const hdr = $('ceHeader');
+    if (hdr) hdr.value = r.header || '';
     if (msg) {
       msg.className = 'output';
       const src = r.source ? ` из файла «${esc(r.source)}»` : '';
@@ -1706,6 +1713,8 @@ async function deleteCharacteristicExample() {
   try {
     await api('/api/v1/characteristic-example', { method: 'DELETE' });
     if (el) el.value = '';
+    const hdr = $('ceHeader');
+    if (hdr) hdr.value = '';
     if (msg) {
       msg.className = 'output';
       msg.innerHTML = '<span style="color:var(--ok)">Пример удалён.</span>';
@@ -1763,6 +1772,49 @@ async function quickAnalyze(id) {
   await analyzeStudent(id);
 }
 
+function characteristicDocHtml(text) {
+  const lines = String(text || '').replace(/\r/g, '').split('\n');
+  const titleIdx = lines.findIndex((l) => /^характеристика(?:\s|$)/i.test(l.trim()));
+  let html = '<div class="doc-paper">';
+  let i = 0;
+  if (titleIdx > 0) {
+    const header = lines.slice(0, titleIdx).join('\n').trim();
+    if (header) html += `<div class="doc-header">${esc(header)}</div>`;
+  }
+  if (titleIdx >= 0) {
+    i = titleIdx;
+    html += `<div class="doc-title">${esc(lines[i].trim())}</div>`;
+    i++;
+    const sub = [];
+    while (i < lines.length && lines[i].trim() !== '') {
+      sub.push(lines[i].trim());
+      i++;
+    }
+    if (sub.length) html += `<div class="doc-subtitle">${esc(sub.join('\n'))}</div>`;
+  }
+  const rest = lines.slice(i).join('\n');
+  for (const block of rest.split(/\n{2,}/).map((b) => b.trim()).filter(Boolean)) {
+    const first = block.split('\n')[0].trim();
+    if (/^(Директор|Классный руководитель|Подпись|Дата)(?:\s|$)/i.test(first) || /^[«\d]/.test(first) && /\d{4}\s*г\.$/.test(first)) {
+      html += `<div class="doc-sign">${esc(block).replace(/\n/g, '<br>')}</div>`;
+    } else {
+      html += `<p class="doc-p">${esc(block).replace(/\n/g, '<br>')}</p>`;
+    }
+  }
+  html += '</div>';
+  return html;
+}
+
+function setCharacteristicOutput(el, text, loopDetected) {
+  el.className = 'output doc-out';
+  el.innerHTML = characteristicDocHtml(text);
+  if (loopDetected) {
+    el.insertAdjacentHTML('afterbegin',
+      '<div class="notice">Модель ушла в повтор — генерация прервана. Попробуй другую модель или снизь температуру.</div>');
+  }
+  el._rawText = text;
+}
+
 async function analyzeCharacteristic() {
   if (!requireModel()) return;
   const sid = $('chStudent').value;
@@ -1774,7 +1826,7 @@ async function analyzeCharacteristic() {
       method: 'POST',
       body: { student_id: +sid },
     });
-    setOutput(out, r.text, r.loop_detected);
+    setCharacteristicOutput(out, r.text, r.loop_detected);
   } catch (e) {
     out.className = 'output';
     out.innerHTML = '<span style="color:var(--bad)">' + esc(e.message) + '</span>';
@@ -1794,21 +1846,57 @@ function openProfileForCharacteristic() {
   openProfile(+sid);
 }
 
-function downloadCharacteristic() {
+function characteristicRawText() {
   const el = $('chOutput');
-  const text = (el && (el.innerText || el.textContent)) || '';
-  if (!text.trim()) { toast('Сначала сгенерируйте характеристику', 'err'); return; }
+  return (el && (el._rawText || el.innerText || el.textContent)) || '';
+}
+
+function characteristicStudentName() {
   const sel = $('chStudent');
-  const name = sel && sel.selectedOptions[0] ? sel.selectedOptions[0].textContent.replace(/\s*\([^)]*\)\s*$/, '').trim() : 'ученик';
-  const blob = new Blob([text], { type: 'text/plain;charset=utf-8' });
+  return sel && sel.selectedOptions[0]
+    ? sel.selectedOptions[0].textContent.replace(/\s*\([^)]*\)\s*$/, '').trim()
+    : 'ученик';
+}
+
+function saveCharacteristicBlob(blob, filename) {
   const a = document.createElement('a');
   a.href = URL.createObjectURL(blob);
-  a.download = `Характеристика — ${name}.txt`;
+  a.download = filename;
   document.body.appendChild(a);
   a.click();
   a.remove();
-  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+
+function downloadCharacteristic() {
+  const text = characteristicRawText();
+  if (!text.trim()) { toast('Сначала сгенерируйте характеристику', 'err'); return; }
+  const name = characteristicStudentName();
+  saveCharacteristicBlob(new Blob([text], { type: 'text/plain;charset=utf-8' }), `Характеристика — ${name}.txt`);
   toast('Файл характеристики скачан', 'ok');
+}
+
+async function downloadCharacteristicDocx() {
+  const text = characteristicRawText();
+  if (!text.trim()) { toast('Сначала сгенерируйте характеристику', 'err'); return; }
+  try {
+    const r = await fetch('/api/v1/analyze/characteristic/docx', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ text }),
+    });
+    if (r.status === 401) { showLogin(); throw new Error('сессия истекла'); }
+    if (!r.ok) {
+      let msg = 'HTTP ' + r.status;
+      try { msg = (await r.json()).error || msg; } catch { /* не JSON */ }
+      throw new Error(msg);
+    }
+    const name = characteristicStudentName();
+    saveCharacteristicBlob(await r.blob(), `Характеристика — ${name}.docx`);
+    toast('Документ .docx скачан', 'ok');
+  } catch (e) {
+    toast('Не удалось скачать .docx: ' + e.message, 'err');
+  }
 }
 
 async function analyzeCompare() {

@@ -552,7 +552,7 @@ fn dos_datetime() -> (u16, u16) {
 }
 
 /// ZIP без сжатия (method=store) с CRC32 — достаточно для фотографий и не требует зависимостей.
-fn build_zip_store(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+pub(crate) fn build_zip_store(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
     let mut out: Vec<u8> = Vec::new();
     let mut central: Vec<u8> = Vec::new();
     let (dos_time, dos_date) = dos_datetime();

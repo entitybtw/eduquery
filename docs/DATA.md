@@ -25,7 +25,7 @@ EDUQUERY_DATA_DIR/
 | `ocr_scans` | сканы документов: файл, MIME, текст OCR, поля, `parser_fields_json`, ученик, статус, применение, `auto_applied`, `last_model_id`, `applied_activity_id` |
 | `ocr_model_results` | результаты распознавания документа моделью по скану: поля, ответ, `parse_ok`, `agreement`, `used_vision`, метрики, оценка, `used` |
 | `models` | зарегистрированные GGUF: путь, размер, sha256, источник |
-| `settings` | ключи `gen_params`, `active_model_id`, `custom_columns_seeded`, `characteristic_example` (пример официальной характеристики — обезличенный или сохранённый как есть, если пользователь выключил обезличивание) и другие |
+| `settings` | ключи `gen_params`, `active_model_id`, `custom_columns_seeded`, `characteristic_example` (пример официальной характеристики — обезличенный или сохранённый как есть, если пользователь выключил обезличивание), `characteristic_header` (шапка организации для готового документа, не обезличивается) и другие |
 | `analyses` | история разборов с привязкой к ученику |
 | `users` | логины, Argon2-хеши, роли, права, лимиты |
 | `usage_log` | запросы к ИИ для лимитов |
