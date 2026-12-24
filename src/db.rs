@@ -196,6 +196,17 @@ impl Db {
             );
             CREATE INDEX IF NOT EXISTS idx_scv_column ON student_custom_values(column_id);
 
+            -- Группы ученика по отдельным предметам (например, «Английский язык — Группа 1»).
+            CREATE TABLE IF NOT EXISTS student_groups (
+                student_id INTEGER NOT NULL REFERENCES students(id) ON DELETE CASCADE,
+                subject    TEXT NOT NULL,
+                group_name TEXT NOT NULL DEFAULT '',
+                position   INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY(student_id, subject)
+            );
+            CREATE INDEX IF NOT EXISTS idx_student_groups_student ON student_groups(student_id);
+
             -- OCR-сканы документов и результаты распознавания моделью.
             CREATE TABLE IF NOT EXISTS ocr_scans (
                 id                 INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -351,6 +362,14 @@ impl Db {
             "INSERT INTO settings(key, value) VALUES (?1, ?2)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             rusqlite::params![key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_setting(&self, key: &str) -> Result<()> {
+        self.conn().execute(
+            "DELETE FROM settings WHERE key = ?1",
+            rusqlite::params![key],
         )?;
         Ok(())
     }

@@ -206,7 +206,7 @@ pub async fn export_students(
     };
     let cols = columns::list_columns(&state.db).unwrap_or_default();
     let mut head: Vec<String> = header(&[
-        "ID ученика", "ФИО", "Группа", "Эл. почта", "Дата рождения", "Адрес", "Семья", "Школа",
+        "ID ученика", "ФИО", "Класс", "Группы по предметам", "Эл. почта", "Дата рождения", "Адрес", "Семья", "Школа",
         "Курс", "Записей", "Средний балл",
         "Успеваемость, %", "Средняя оценка", "Пропущено уроков", "Из них без уважит. причины",
         "Записей в портфолио", "Поощрений", "Замечаний и нарушений", "Питался, % дней",
@@ -221,6 +221,7 @@ pub async fn export_students(
             s.external_id,
             s.full_name,
             s.group_name,
+            students::format_subject_groups(&s.subject_groups),
             s.email,
             s.birth_date,
             s.address,
@@ -250,9 +251,10 @@ pub async fn export_students(
 
 /// Колонки «записей» — те же, что принимает импорт, поэтому файл можно загрузить обратно.
 const RECORD_COLUMNS: &[&str] = &[
-    "ID ученика", "ФИО", "Группа", "Эл. почта", "Тип записи", "Предмет", "Название", "Дата",
+    "ID ученика", "ФИО", "Класс", "Эл. почта", "Тип записи", "Предмет", "Название", "Дата",
     "Балл", "Макс. балл", "Оценка", "Статус", "Время, мин", "Пропущено уроков",
     "Причина пропуска", "Уважительная", "Категория", "Уровень / оплата", "Комментарий",
+    "Группы по предметам",
 ];
 
 /// Все записи (работы, оценки, пропуски, портфолио, поведение, питание).
@@ -263,14 +265,20 @@ pub async fn export_activities(
     let mut sql = String::from(
         "SELECT s.external_id, s.full_name, s.group_name, s.email, a.kind, a.subject, a.title,
                 a.occurred_at, a.score, a.max_score, a.grade, a.status, a.duration_min, a.amount,
-                a.reason, a.category, a.level, a.comment
+                a.reason, a.category, a.level, a.comment,
+                COALESCE((SELECT group_concat(sg.subject || ': ' || sg.group_name, '; ')
+                          FROM student_groups sg WHERE sg.student_id = s.id), '')
          FROM activities a JOIN students s ON s.id = a.student_id WHERE 1=1",
     );
     let mut args: Vec<String> = Vec::new();
     if !q.q.is_empty() {
-        sql.push_str(" AND (s.full_name LIKE ? OR s.external_id LIKE ? OR s.group_name LIKE ?)");
+        sql.push_str(
+            " AND (s.full_name LIKE ? OR s.external_id LIKE ? OR s.group_name LIKE ? \
+               OR EXISTS (SELECT 1 FROM student_groups sg WHERE sg.student_id = s.id \
+                          AND (sg.subject LIKE ? OR sg.group_name LIKE ?)))",
+        );
         let like = format!("%{}%", q.q);
-        args.extend([like.clone(), like.clone(), like]);
+        args.extend([like.clone(), like.clone(), like.clone(), like.clone(), like]);
     }
     if !q.group.is_empty() {
         sql.push_str(" AND s.group_name = ?");
@@ -311,6 +319,7 @@ pub async fn export_activities(
             r.get::<_, String>(15)?,
             r.get::<_, String>(16)?,
             r.get::<_, String>(17)?,
+            r.get::<_, String>(18)?,
         ])
     });
     let mut rows = vec![header(RECORD_COLUMNS)];
@@ -331,6 +340,7 @@ pub async fn import_template(State(state): State<Arc<AppState>>) -> Response {
     }
     let r = |v: &[&str]| -> Vec<String> {
         let mut row: Vec<String> = v.iter().map(|s| s.to_string()).collect();
+        row.push("Английский язык: Группа 1".to_string());
         row.push("МБОУ «Школа № 12 г. Примерска»".to_string());
         for _ in &cols {
             row.push(String::new());
@@ -492,7 +502,7 @@ pub async fn export_documents(
         "Файл",
         "Ученик",
         "ID ученика",
-        "Группа",
+        "Класс",
         "Тип документа",
         "Название",
         "Сводка",

@@ -9,13 +9,25 @@ use std::collections::{BTreeMap, HashMap};
 use crate::columns;
 use crate::db::Db;
 
+/// Группа ученика по конкретному предмету.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SubjectGroup {
+    #[serde(default)]
+    pub subject: String,
+    #[serde(default, alias = "group", alias = "группа", alias = "класс")]
+    pub group_name: String,
+}
+
 /// Краткая карточка ученика в списке.
 #[derive(Debug, Clone, Serialize)]
 pub struct StudentSummary {
     pub id: i64,
     pub external_id: String,
     pub full_name: String,
+    /// Класс ученика (поле `group_name` сохранено для совместимости API/БД).
     pub group_name: String,
+    /// Группы по предметам: [{subject, group_name}].
+    pub subject_groups: Vec<SubjectGroup>,
     pub email: String,
     pub grade: Option<i64>,
     /// Дата рождения в свободном виде (обычно ГГГГ-ММ-ДД).
@@ -199,6 +211,7 @@ fn map_summary(r: &Row<'_>) -> rusqlite::Result<StudentSummary> {
         external_id: r.get(1)?,
         full_name: r.get(2)?,
         group_name: r.get(3)?,
+        subject_groups: Vec::new(),
         email: r.get(4)?,
         grade: r.get(5)?,
         birth_date: r.get(6)?,
@@ -238,6 +251,7 @@ pub fn get_student(db: &Db, id: i64) -> Result<Option<StudentDetail>> {
         return Ok(None);
     };
     summary.custom = columns::values_for_student_conn(&conn, id)?;
+    summary.subject_groups = load_subject_groups_conn(&conn, id)?;
     summary.custom_titles = columns::list_columns_conn(&conn)?
         .into_iter()
         .map(|c| (c.key, c.title))
@@ -480,10 +494,12 @@ pub fn list_students(
     if !query.is_empty() {
         sql.push_str(
             " AND (s.full_name LIKE ? OR s.external_id LIKE ? OR s.group_name LIKE ? \
-             OR s.family LIKE ? OR s.address LIKE ? OR s.school LIKE ?)",
+             OR s.family LIKE ? OR s.address LIKE ? OR s.school LIKE ? \
+             OR EXISTS (SELECT 1 FROM student_groups sg WHERE sg.student_id = s.id \
+                        AND (sg.subject LIKE ? OR sg.group_name LIKE ?)))",
         );
         let like = format!("%{query}%");
-        for _ in 0..6 {
+        for _ in 0..8 {
             args.push(Box::new(like.clone()));
         }
     }
@@ -505,18 +521,141 @@ pub fn list_students(
     let rows = stmt.query_map(params_from_iter(args.iter()), map_summary)?;
     let mut list = rows.collect::<rusqlite::Result<Vec<_>>>()?;
     let values = columns::all_values_conn(&conn)?;
+    let all_groups = all_subject_groups_conn(&conn)?;
     let titles: BTreeMap<String, String> = columns::list_columns_conn(&conn)?
         .into_iter()
         .map(|c| (c.key, c.title))
         .collect();
     for s in &mut list {
         s.custom = values.get(&s.id).cloned().unwrap_or_default();
+        s.subject_groups = all_groups.get(&s.id).cloned().unwrap_or_default();
         s.custom_titles = titles.clone();
     }
     Ok(list)
 }
 
-/// Список групп.
+/// Группы по предметам одного ученика.
+pub fn load_subject_groups_conn(conn: &rusqlite::Connection, student_id: i64) -> Result<Vec<SubjectGroup>> {
+    let mut stmt = conn.prepare(
+        "SELECT subject, group_name FROM student_groups
+         WHERE student_id = ?1 ORDER BY position ASC, subject COLLATE NOCASE",
+    )?;
+    let rows = stmt.query_map(params![student_id], |r| {
+        Ok(SubjectGroup {
+            subject: r.get(0)?,
+            group_name: r.get(1)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+fn all_subject_groups_conn(
+    conn: &rusqlite::Connection,
+) -> Result<HashMap<i64, Vec<SubjectGroup>>> {
+    let mut stmt = conn.prepare(
+        "SELECT student_id, subject, group_name FROM student_groups
+         ORDER BY student_id, position ASC, subject COLLATE NOCASE",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            SubjectGroup {
+                subject: r.get(1)?,
+                group_name: r.get(2)?,
+            },
+        ))
+    })?;
+    let mut out: HashMap<i64, Vec<SubjectGroup>> = HashMap::new();
+    for row in rows {
+        let (sid, g) = row?;
+        out.entry(sid).or_default().push(g);
+    }
+    Ok(out)
+}
+
+fn clean_subject_groups(groups: &[SubjectGroup]) -> Vec<SubjectGroup> {
+    let mut out: Vec<SubjectGroup> = Vec::new();
+    for g in groups {
+        let subject = g.subject.trim().to_string();
+        let group_name = g.group_name.trim().to_string();
+        if subject.is_empty() && group_name.is_empty() {
+            continue;
+        }
+        if subject.is_empty() || group_name.is_empty() {
+            continue;
+        }
+        if let Some(existing) = out
+            .iter_mut()
+            .find(|x| x.subject.eq_ignore_ascii_case(&subject) || x.subject.to_lowercase() == subject.to_lowercase())
+        {
+            existing.subject = subject;
+            existing.group_name = group_name;
+        } else {
+            out.push(SubjectGroup { subject, group_name });
+        }
+    }
+    out
+}
+
+fn save_subject_groups_conn(
+    conn: &rusqlite::Connection,
+    student_id: i64,
+    groups: &[SubjectGroup],
+) -> Result<()> {
+    conn.execute(
+        "DELETE FROM student_groups WHERE student_id = ?1",
+        params![student_id],
+    )?;
+    for (pos, g) in clean_subject_groups(groups).iter().enumerate() {
+        conn.execute(
+            "INSERT INTO student_groups(student_id, subject, group_name, position)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![student_id, g.subject, g.group_name, pos as i64],
+        )?;
+    }
+    Ok(())
+}
+
+/// Разобрать группы по предметам из строки CSV/JSON: «Английский язык: Группа 1; Информатика: Группа 2».
+pub fn parse_subject_groups(raw: &str) -> Vec<SubjectGroup> {
+    let mut out = Vec::new();
+    for part in raw.split([';', '\n']) {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let (subject, group) = match part.split_once(':') {
+            Some((s, g)) => (s, g),
+            None => match part.split_once(" — ") {
+                Some((s, g)) => (s, g),
+                None => match part.split_once(" - ") {
+                    Some((s, g)) => (s, g),
+                    None => continue,
+                },
+            },
+        };
+        let subject = subject.trim();
+        let group_name = group.trim();
+        if !subject.is_empty() && !group_name.is_empty() {
+            out.push(SubjectGroup {
+                subject: subject.to_string(),
+                group_name: group_name.to_string(),
+            });
+        }
+    }
+    clean_subject_groups(&out)
+}
+
+/// Строка для CSV-экспорта групп по предметам.
+pub fn format_subject_groups(groups: &[SubjectGroup]) -> String {
+    groups
+        .iter()
+        .map(|g| format!("{}: {}", g.subject, g.group_name))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Список классов.
 pub fn list_groups(db: &Db) -> Result<Vec<String>> {
     let conn = db.conn();
     let mut stmt = conn.prepare("SELECT DISTINCT group_name FROM students WHERE group_name <> '' ORDER BY group_name")?;
@@ -631,12 +770,12 @@ pub fn overview(db: &Db) -> Result<Overview> {
 
 // ───────────────────────────── Статистика ─────────────────────────────
 
-/// Агрегаты для вкладки «Статистика»; `group` пустая строка — все группы.
+/// Агрегаты для вкладки «Статистика»; `group` пустая строка — все классы.
 pub fn stats(db: &Db, group: &str) -> Result<Value> {
     use serde_json::json;
     let students = list_students(db, "", group, "")?;
     let conn = db.conn();
-    // Общая выборка: активности учеников выбранной группы.
+    // Общая выборка: активности учеников выбранного класса.
     const FROM: &str = "FROM activities a JOIN students s ON s.id = a.student_id \
                         WHERE (?1 = '' OR s.group_name = ?1)";
 
@@ -688,7 +827,7 @@ pub fn stats(db: &Db, group: &str) -> Result<Value> {
     )?;
     drop(conn);
 
-    // По группам (без фильтра по группе — сравнение групп между собой).
+    // По классам (без фильтра по классу — сравнение классов между собой).
     let all = list_students(db, "", "", "")?;
     let mut groups: Vec<Value> = Vec::new();
     let mut names: Vec<String> = all.iter().map(|s| s.group_name.clone()).filter(|g| !g.is_empty()).collect();
@@ -759,6 +898,14 @@ pub struct ImportRow {
     pub full_name: Option<String>,
     #[serde(default, alias = "group", alias = "группа", alias = "class", alias = "класс")]
     pub group_name: Option<String>,
+    #[serde(
+        default,
+        alias = "группы_по_предметам",
+        alias = "предметные_группы",
+        alias = "subject_groups",
+        deserialize_with = "de_subject_groups"
+    )]
+    pub subject_groups: Option<Vec<SubjectGroup>>,
     #[serde(default, alias = "email", alias = "эл_почта", alias = "почта", alias = "e_mail", alias = "электронная_почта")]
     pub email: Option<String>,
     #[serde(default, alias = "birth_date", alias = "дата_рождения", alias = "день_рождения", alias = "дата_рождения_ученика")]
@@ -816,6 +963,28 @@ fn de_opt_f64<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Opt
 
 fn de_opt_i64<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<i64>, D::Error> {
     de_opt_f64(d).map(|v| v.map(|x| x.round() as i64))
+}
+
+/// Группы по предметам из JSON-массива или строки CSV.
+fn de_subject_groups<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Vec<SubjectGroup>>, D::Error> {
+    let value = Option::<Value>::deserialize(d)?;
+    Ok(match value {
+        Some(Value::Array(items)) => {
+            let mut out = Vec::new();
+            for item in items {
+                match serde_json::from_value::<SubjectGroup>(item) {
+                    Ok(g) if !g.subject.trim().is_empty() && !g.group_name.trim().is_empty() => out.push(g),
+                    _ => {}
+                }
+            }
+            Some(out)
+        }
+        Some(Value::String(s)) => Some(parse_subject_groups(&s)),
+        Some(Value::Null) | None => None,
+        _ => None,
+    })
 }
 
 /// Строка или bool/число из JSON → строка.
@@ -968,6 +1137,8 @@ pub struct ProfileUpdate {
     pub family: Option<String>,
     #[serde(default)]
     pub school: Option<String>,
+    #[serde(default, alias = "группы_по_предметам", alias = "subject_groups")]
+    pub subject_groups: Option<Vec<SubjectGroup>>,
     #[serde(default)]
     pub custom: Option<HashMap<String, String>>,
 }
@@ -976,8 +1147,9 @@ pub struct ProfileUpdate {
 pub fn update_profile(db: &Db, id: i64, p: &ProfileUpdate) -> Result<bool> {
     let clean = |v: &Option<String>| v.as_ref().map(|s| s.trim().to_string());
     let grade = p.grade.filter(|g| (1..=11).contains(g));
-    let conn = db.conn();
-    let changed = conn.execute(
+    let mut conn = db.conn();
+    let tx = conn.transaction()?;
+    let changed = tx.execute(
         "UPDATE students SET
             full_name  = COALESCE(?2, full_name),
             group_name = COALESCE(?3, group_name),
@@ -1003,9 +1175,13 @@ pub fn update_profile(db: &Db, id: i64, p: &ProfileUpdate) -> Result<bool> {
     )?;
     if changed > 0 {
         if let Some(custom) = &p.custom {
-            columns::set_values_conn(&conn, id, custom)?;
+            columns::set_values_conn(&tx, id, custom)?;
+        }
+        if let Some(groups) = &p.subject_groups {
+            save_subject_groups_conn(&tx, id, groups)?;
         }
     }
+    tx.commit()?;
     Ok(changed > 0)
 }
 
@@ -1030,18 +1206,21 @@ pub struct NewStudent {
     pub family: String,
     #[serde(default, alias = "school", alias = "школа")]
     pub school: String,
+    #[serde(default, alias = "subject_groups", alias = "группы_по_предметам", alias = "предметные_группы")]
+    pub subject_groups: Vec<SubjectGroup>,
 }
 
 /// Создать ученика. Если внешний ID не указан, генерируется свободный `AUTO-…`.
 pub fn create_student(db: &Db, req: &NewStudent) -> Result<i64> {
-    let conn = db.conn();
+    let mut conn = db.conn();
+    let tx = conn.transaction()?;
     let full_name = req.full_name.trim();
     if full_name.is_empty() {
         bail!("укажите ФИО ученика");
     }
     let external_id = req.external_id.as_deref().map(str::trim).unwrap_or("");
     let eid = if !external_id.is_empty() {
-        let exists: bool = conn
+        let exists: bool = tx
             .query_row(
                 "SELECT 1 FROM students WHERE external_id = ?1",
                 params![external_id],
@@ -1054,11 +1233,11 @@ pub fn create_student(db: &Db, req: &NewStudent) -> Result<i64> {
         }
         external_id.to_string()
     } else {
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM students", [], |r| r.get(0))?;
+        let count: i64 = tx.query_row("SELECT COUNT(*) FROM students", [], |r| r.get(0))?;
         let mut n = count + 1;
         loop {
             let candidate = format!("AUTO-{n:04}");
-            let exists: bool = conn
+            let exists: bool = tx
                 .query_row(
                     "SELECT 1 FROM students WHERE external_id = ?1",
                     params![candidate],
@@ -1073,7 +1252,7 @@ pub fn create_student(db: &Db, req: &NewStudent) -> Result<i64> {
         }
     };
     let grade = req.grade.filter(|g| (1..=11).contains(g));
-    conn.execute(
+    tx.execute(
         "INSERT INTO students(external_id, full_name, group_name, email, grade,
                               birth_date, address, family, school)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -1090,8 +1269,10 @@ pub fn create_student(db: &Db, req: &NewStudent) -> Result<i64> {
         ],
     )
     .with_context(|| format!("не удалось создать ученика «{full_name}»"))?;
-    let id = conn.last_insert_rowid();
-    columns::apply_defaults_conn(&conn, id)?;
+    let id = tx.last_insert_rowid();
+    columns::apply_defaults_conn(&tx, id)?;
+    save_subject_groups_conn(&tx, id, &req.subject_groups)?;
+    tx.commit()?;
     Ok(id)
 }
 
@@ -1175,6 +1356,9 @@ fn upsert_student(
         if !custom.is_empty() {
             columns::set_values_conn(&conn, id, custom)?;
         }
+        if let Some(groups) = &row.subject_groups {
+            save_subject_groups_conn(&conn, id, groups)?;
+        }
         result.students_updated += 1;
         return Ok(Some(id));
     }
@@ -1195,6 +1379,9 @@ fn upsert_student(
     columns::apply_defaults_conn(&conn, id)?;
     if !custom.is_empty() {
         columns::set_values_conn(&conn, id, custom)?;
+    }
+    if let Some(groups) = &row.subject_groups {
+        save_subject_groups_conn(&conn, id, groups)?;
     }
     result.students_created += 1;
     Ok(Some(id))
@@ -1353,7 +1540,7 @@ fn chrono_now() -> String {
 pub fn clear_all(db: &Db) -> Result<()> {
     let conn = db.conn();
     conn.execute_batch(
-        "DELETE FROM analyses; DELETE FROM activities; DELETE FROM students;",
+        "DELETE FROM analyses; DELETE FROM activities; DELETE FROM student_groups; DELETE FROM students;",
     )?;
     Ok(())
 }

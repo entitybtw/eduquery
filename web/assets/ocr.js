@@ -32,7 +32,7 @@ const OCR_FIELD_LABELS = {
   title: 'Название / событие',
   student_name: 'Ученик',
   school: 'Школа',
-  group_name: 'Класс / группа',
+  group_name: 'Класс',
   level: 'Уровень',
   result: 'Результат',
   subject: 'Предмет',
@@ -111,7 +111,7 @@ function ocrFallbackSummary(f) {
     s += ' «' + title + '»';
   }
   if (f.student_name) s += ' — документ ученика: ' + f.student_name;
-  if (f.group_name) s += ', класс/группа: ' + f.group_name;
+  if (f.group_name) s += ', класс: ' + f.group_name;
   if (f.school) s += ', школа/организация: ' + f.school;
   const details = [];
   if (f.result) details.push('Результат или награда: ' + f.result);

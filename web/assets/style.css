@@ -618,3 +618,14 @@ body{background:var(--b0);color:var(--t0)}
 .ocr-summary-actions{display:flex;gap:6px;flex-wrap:wrap}
 .ocr-summary-edit{width:100%;min-height:96px;padding:8px 10px;background:var(--b2);border:1px solid var(--accent-border);border-radius:var(--radius-sm);color:var(--t0);font-size:13px;line-height:1.5;font-family:inherit;resize:vertical}
 .ocr-summary-edit:focus{outline:none;box-shadow:0 0 0 2px var(--ag)}
+
+/* ── группы ученика по предметам ── */
+.sg-list{display:flex;flex-direction:column;gap:6px;margin:6px 0 8px}
+.sg-row{display:grid;grid-template-columns:1.4fr 1fr auto;gap:6px;align-items:center}
+.sg-row input{width:100%;padding:6px 9px;background:var(--b2);border:1px solid var(--br1);color:var(--t0);font-size:13px;font-family:inherit;border-radius:var(--radius-sm)}
+.sg-row input:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 2px var(--ag)}
+.sg-inline{display:block;font-size:11px;line-height:1.35;margin-top:2px}
+@media(max-width:760px){
+  .sg-row{grid-template-columns:1fr}
+  .sg-row input{min-height:42px;font-size:15px;padding:8px 10px}
+}

@@ -1,7 +1,7 @@
 //! HTTP-сервер: REST API + отдача веб-интерфейса.
 
 use axum::{
-    extract::{Path, Query, State},
+    extract::{Multipart, Path, Query, State},
     http::{header, HeaderValue, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -22,6 +22,7 @@ use crate::auth::{self, Auth};
 use crate::bench::{self, BenchState};
 use crate::columns;
 use crate::db::Db;
+use crate::doc_text;
 use crate::llm::{ChatMessage, Engine, GenOutput, GenParams};
 use crate::models::{self, ModelRecord, ModelStore};
 use crate::ocr;
@@ -146,6 +147,16 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/ocr/scans/{id}/image", get(ocr::image_handler))
         .route("/api/v1/ocr/results/{id}/rating", post(ocr::rate_result_handler))
         .route("/api/v1/params", get(get_params).post(save_params))
+        .route(
+            "/api/v1/characteristic-example",
+            get(get_characteristic_example)
+                .post(save_characteristic_example)
+                .delete(delete_characteristic_example),
+        )
+        .route(
+            "/api/v1/characteristic-example/document",
+            post(save_characteristic_example_document),
+        )
         .route("/api/v1/settings/{key}", get(get_setting).post(set_setting))
         .route("/health", get(health));
 
@@ -231,6 +242,9 @@ fn required_perm(method: &axum::http::Method, path: &str) -> Need {
         "/api/v1/models/catalog" | "/api/v1/models/status" | "/api/v1/models" if read => Need::Any,
         "/api/v1/params" if read => Need::Any,
         "/api/v1/params" => Need::Perm("models"),
+        "/api/v1/characteristic-example" if read => Need::Perm("view"),
+        "/api/v1/characteristic-example" => Need::Perm("models"),
+        "/api/v1/characteristic-example/document" => Need::Perm("models"),
         "/api/v1/benchmarks/export.csv" => Need::Perm("export"),
         p if p.starts_with("/api/v1/benchmarks") && read => Need::Any,
         p if p.starts_with("/api/v1/benchmarks") => Need::Perm("models"),
@@ -534,7 +548,7 @@ async fn student_context(State(state): State<Arc<AppState>>, Path(id): Path<i64>
     }
 }
 
-/// Редактирование профиля ученика: ФИО, группа, дата рождения, адрес, семья.
+/// Редактирование профиля ученика: ФИО, класс, группы по предметам, дата рождения, адрес, семья.
 async fn update_student_profile(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
@@ -632,7 +646,7 @@ struct StatsQuery {
     group: String,
 }
 
-/// Данные для вкладки «Статистика» (с фильтром по группе).
+/// Данные для вкладки «Статистика» (с фильтром по классу).
 async fn stats(State(state): State<Arc<AppState>>, Query(q): Query<StatsQuery>) -> Response {
     match students::stats(&state.db, &q.group) {
         Ok(v) => Json(v).into_response(),
@@ -968,6 +982,181 @@ async fn save_params(
     }
 }
 
+async fn get_characteristic_example(State(state): State<Arc<AppState>>) -> Response {
+    Json(json!({"text": analysis::characteristic_example(&state.db)})).into_response()
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+struct CharacteristicExampleReq {
+    #[serde(default)]
+    text: String,
+    /// Обезличивать ли текст перед сохранением (по умолчанию — да).
+    #[serde(default = "default_true")]
+    anonymize: bool,
+}
+
+/// Разобрать текстовый флаг multipart-формы: «0», «false», «no», «off» — выключено.
+fn parse_bool_flag(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off" | "нет"
+    )
+}
+
+/// Обезличить (если нужно) текст примера и сохранить его в настройках.
+fn save_characteristic_example_text(
+    state: &AppState,
+    raw: &str,
+    anonymize: bool,
+) -> Result<Value, (StatusCode, String)> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "вставьте текст примера характеристики".to_string(),
+        ));
+    }
+    let (text, replacements, name_replacements, birth_date_replacements, address_replacements) =
+        if anonymize {
+            let result = crate::anonymize::anonymize(raw);
+            if result.text.trim().is_empty() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "после обезличивания текст пуст".to_string(),
+                ));
+            }
+            (
+                result.text,
+                result.replacements,
+                result.name_replacements,
+                result.birth_date_replacements,
+                result.address_replacements,
+            )
+        } else {
+            (raw.to_string(), 0, 0, 0, 0)
+        };
+    state
+        .db
+        .set_setting("characteristic_example", &text)
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("ошибка сохранения примера: {e}"),
+            )
+        })?;
+    Ok(json!({
+        "status": "ok",
+        "text": text,
+        "anonymized": anonymize,
+        "replacements": replacements,
+        "name_replacements": name_replacements,
+        "birth_date_replacements": birth_date_replacements,
+        "address_replacements": address_replacements,
+    }))
+}
+
+/// Принять пример характеристики, обезличить имена и сохранить для генерации.
+async fn save_characteristic_example(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CharacteristicExampleReq>,
+) -> Response {
+    match save_characteristic_example_text(&state, &req.text, req.anonymize) {
+        Ok(v) => Json(v).into_response(),
+        Err((code, msg)) => json_err(&msg, code),
+    }
+}
+
+/// Загрузить документ-пример (DOCX, ODT, RTF, HTML, TXT и др.), извлечь текст и сохранить.
+async fn save_characteristic_example_document(
+    State(state): State<Arc<AppState>>,
+    mut multipart: Multipart,
+) -> Response {
+    let mut uploaded: Option<(String, Vec<u8>)> = None;
+    let mut anonymize: Option<bool> = None;
+    loop {
+        match multipart.next_field().await {
+            Ok(Some(field)) => {
+                let name = field.name().unwrap_or("").to_string();
+                if name == "anonymize" {
+                    if let Ok(v) = field.text().await {
+                        anonymize = Some(parse_bool_flag(&v));
+                    }
+                    continue;
+                }
+                let file_name = field.file_name().map(|s| s.to_string());
+                if file_name.is_some() || name == "file" || name == "document" {
+                    let fname = file_name
+                        .unwrap_or_else(|| "документ".to_string())
+                        .rsplit(['/', '\\'])
+                        .next()
+                        .unwrap_or("документ")
+                        .chars()
+                        .take(180)
+                        .collect::<String>();
+                    match field.bytes().await {
+                        Ok(b) => uploaded = Some((fname, b.to_vec())),
+                        Err(e) => {
+                            return json_err(
+                                &format!("не удалось прочитать файл: {e}"),
+                                StatusCode::BAD_REQUEST,
+                            )
+                        }
+                    }
+                } else {
+                    let _ = field.bytes().await;
+                }
+            }
+            Ok(None) => break,
+            Err(e) => {
+                return json_err(
+                    &format!("некорректная загрузка: {e}"),
+                    StatusCode::BAD_REQUEST,
+                )
+            }
+        }
+    }
+    let Some((file_name, bytes)) = uploaded else {
+        return json_err("не выбран файл документа", StatusCode::BAD_REQUEST);
+    };
+    if bytes.is_empty() {
+        return json_err("пустой файл", StatusCode::BAD_REQUEST);
+    }
+    if bytes.len() > doc_text::MAX_DOCUMENT_BYTES {
+        return json_err(
+            "файл слишком большой (максимум 25 МБ)",
+            StatusCode::PAYLOAD_TOO_LARGE,
+        );
+    }
+    let extracted = match doc_text::extract_text(&file_name, &bytes) {
+        Ok(t) => t,
+        Err(msg) => return json_err(&msg, StatusCode::BAD_REQUEST),
+    };
+    let do_anonymize = anonymize.unwrap_or(true);
+    match save_characteristic_example_text(&state, &extracted, do_anonymize) {
+        Ok(mut v) => {
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("source".to_string(), json!(file_name));
+            }
+            Json(v).into_response()
+        }
+        Err((code, msg)) => json_err(&msg, code),
+    }
+}
+
+async fn delete_characteristic_example(State(state): State<Arc<AppState>>) -> Response {
+    match state.db.delete_setting("characteristic_example") {
+        Ok(()) => Json(json!({"status": "ok"})).into_response(),
+        Err(e) => json_err(
+            &format!("ошибка удаления примера: {e}"),
+            StatusCode::INTERNAL_SERVER_ERROR,
+        ),
+    }
+}
+
 async fn get_setting(State(state): State<Arc<AppState>>, Path(key): Path<String>) -> Response {
     match state.db.get_setting(&key) {
         Some(v) => Json(json!({"key": key, "value": v})).into_response(),
@@ -1016,6 +1205,15 @@ pub struct ChatMsg {
 /// Собрать список сообщений из запроса: системная инструкция, необязательная
 /// пара «пример запроса → пример ответа» и сами сообщения пользователя.
 fn build_messages(req: &GenRequest, params: &GenParams) -> Vec<ChatMessage> {
+    build_messages_with_example(req, params, None)
+}
+
+/// Собрать сообщения с возможной отдельной few-shot парой (например, для характеристики).
+fn build_messages_with_example(
+    req: &GenRequest,
+    params: &GenParams,
+    example_override: Option<&(String, String)>,
+) -> Vec<ChatMessage> {
     let sys = req
         .system
         .clone()
@@ -1039,7 +1237,14 @@ fn build_messages(req: &GenRequest, params: &GenParams) -> Vec<ChatMessage> {
         }
     }
 
-    compose_messages(&sys, &params.example_input, &params.example_answer, &actual)
+    let (example_input, example_answer) = match example_override {
+        Some((input, answer)) => (input.as_str(), answer.as_str()),
+        None => (
+            params.example_input.as_str(),
+            params.example_answer.as_str(),
+        ),
+    };
+    compose_messages(&sys, example_input, example_answer, &actual)
 }
 
 /// Склеить системный промпт, few-shot пример и рабочие сообщения.
@@ -1221,7 +1426,7 @@ async fn analyze_student(
         system: None,
         params: req.params,
     };
-    run_analysis(state, gen, Some(req.student_id), "student").await
+    run_analysis(state, gen, Some(req.student_id), "student", None).await
 }
 
 #[derive(Deserialize)]
@@ -1258,7 +1463,7 @@ async fn analyze_compare(
         system: None,
         params: req.params,
     };
-    run_analysis(state, gen, None, "compare").await
+    run_analysis(state, gen, None, "compare", None).await
 }
 
 #[derive(Deserialize)]
@@ -1292,7 +1497,7 @@ async fn analyze_ask(
         system: None,
         params: req.params,
     };
-    run_analysis(state, gen, Some(req.student_id), "ask").await
+    run_analysis(state, gen, Some(req.student_id), "ask", None).await
 }
 
 #[derive(Deserialize)]
@@ -1325,7 +1530,8 @@ async fn analyze_characteristic(
         system: None,
         params: req.params,
     };
-    run_analysis(state, gen, Some(req.student_id), "characteristic").await
+    let example = analysis::characteristic_example_messages(&state.db);
+    run_analysis(state, gen, Some(req.student_id), "characteristic", example).await
 }
 
 #[derive(Deserialize)]
@@ -1392,7 +1598,7 @@ async fn analyze_overview(
         system: None,
         params: req.params,
     };
-    run_analysis(state, gen, None, "overview").await
+    run_analysis(state, gen, None, "overview", None).await
 }
 
 /// Общая обёртка запуска анализа + сохранение в БД.
@@ -1401,13 +1607,14 @@ async fn run_analysis(
     gen: GenRequest,
     student_id: Option<i64>,
     source: &'static str,
+    example_override: Option<(String, String)>,
 ) -> Response {
     let path = match resolve_model_path(&state, gen.model_id.as_deref()) {
         Ok(p) => p,
         Err(e) => return json_err(&e, StatusCode::BAD_REQUEST),
     };
     let params = merged_params(&state, gen.params.as_ref());
-    let msgs = build_messages(&gen, &params);
+    let msgs = build_messages_with_example(&gen, &params, example_override.as_ref());
     let engine = state.engine.clone();
     let model = path.clone();
     let model_id = path

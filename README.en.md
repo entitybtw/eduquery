@@ -15,7 +15,7 @@ llama.cpp running **on your own server**. Student data never leaves your machine
   the scan. OCR via `tesseract` is only a partial hint and a fallback for text models.
 - **Students and grades:** add or delete students from the UI, enter grades from the table or
   student card, browse the grade journal and see the average grade calculated automatically per
-  student, subject and group.
+  student, subject and class.
 - **Custom table columns:** text, number, date and select fields; column templates for portfolio
   and contacts.
 - **Simple mode** and a mobile-friendly UI are on by default for everyday work: students, grades,
@@ -25,20 +25,26 @@ llama.cpp running **on your own server**. Student data never leaves your machine
   `usage_metrics`; administrators see the summary by model, source and recent calls in Settings.
 - Journal data beyond grades: **absences with reasons, portfolio (certificates, awards, thanks),
   behaviour, school meals** — all of it goes into the AI analysis.
-- Student profile: **school, date of birth, address and family background**; family and custom
-  details appear in the table, student card and official characteristic.
+- Student profile: **class, subject groups** (e.g. "English — Group 1", "Computer Science —
+  Group 2"), **school, date of birth, address and family background**; subject groups, family
+  and custom details appear in the table, student card, search, import/export and AI context.
 - **Official characteristic** with a separate document prompt and a separate **few-shot example**
-  field that is never mixed into the system prompt.
+  field that is never mixed into the system prompt. In Settings you can paste an example of a
+  finished characteristic or attach a whole document (DOCX, ODT, RTF, HTML, TXT and others); the
+  server extracts the text, strips personal data by default (Russian full names, initials,
+  patronymics and surnames become `[ФИО]`, birth dates `[ДАТА РОЖДЕНИЯ]`, street addresses
+  `[АДРЕС]`; organisations, classes and ordinary event dates stay intact), and you can turn
+  anonymisation off. The example is used as a few-shot pair without replacing the student's facts.
 - **Benchmarks and model priority:** compare installed models on one student review,
   characteristic or custom prompt; answers side by side, speed, tokens, stars, answer regeneration,
   an automatic model ranking by ratings with a recommended model, and CSV export.
-- **Statistics** with charts: grades, absences, portfolio, behaviour, meals, group comparison and
+- **Statistics** with charts: grades, absences, portfolio, behaviour, meals, class comparison and
   student rankings.
 - Multi-user: accounts in SQLite, per-user permissions and AI request limits.
 - Tables in and out: import CSV/JSON, export the table you are looking at.
 - Password login and fictional demo data included.
 
-Current version: **0.6.0**. Detailed documentation is in Russian in [`docs/README.md`](docs/README.md).
+Current version: **0.7.1**. Detailed documentation is in Russian in [`docs/README.md`](docs/README.md).
 
 ## Quick start
 
@@ -100,18 +106,18 @@ the document text manually.
 
 | Section | What it does |
 |---|---|
-| Overview | Summary per group, activity trends |
-| Students | Table with grades, absences, portfolio, remarks, meals, school and custom columns; add/delete students; student card with grade journal and document gallery; add/delete records manually; profile |
+| Overview | Summary per class, activity trends |
+| Students | Table with grades, absences, portfolio, remarks, meals, school, class, subject groups and custom columns; add/delete students; student card with grade journal and document gallery; add/delete records manually; profile with class and subject groups |
 | Scan | Camera/gallery upload, recognition by a vision model from the image itself (layout, logos, seals, signatures), OCR as a partial hint/fallback, document type detection, detailed AI verdict and document data, Russian name case/gender understanding, automatic student match and attachment to the student's gallery and portfolio without confirmation, creating a new student from the scan, scan history, document and photo export |
-| Statistics | Charts and counters: grade distribution, grades by subject, absences by reason and month, portfolio by kind and level, praises and remarks, meals, trends, group comparison, top-10 students |
-| AI analysis | Student review, official characteristic, compare two students, group overview, free-form question |
+| Statistics | Charts and counters: grade distribution, grades by subject, absences by reason and month, portfolio by kind and level, praises and remarks, meals, trends, class comparison, top-10 students |
+| AI analysis | Student review, official characteristic, compare two students, class overview, free-form question |
 | Benchmarks | Compare installed models on one task: answers side by side, tokens/s, duration, loop flag, 1–5 stars, answer regeneration, model priority ranking with a recommended model, history and CSV |
 | Columns | Create and edit custom table columns (`text`, `number`, `date`, `select`), templates, position and table visibility |
 | Import | Upload one or several CSV/JSON tables; optionally replace all current data |
 | Export | Download the current students table, all activity records, analysis history, benchmarks, the recognised documents table (CSV) and document photos (ZIP) |
 | Users | Create accounts, set permissions and AI request limits (admins only) |
 | Models | GGUF catalog (including vision models with a projector), download by URL, activation, deletion, resume interrupted downloads |
-| Settings | Simple mode, theme and accent; generation parameters, system prompt and few-shot example; model usage statistics and document recognition quality (advanced blocks require `models` and full mode) |
+| Settings | Simple mode, theme and accent; official characteristic example: paste text or attach a document, anonymisation of names, birth dates and addresses with an option to disable it (available in simple mode with `models`); generation parameters, system prompt and few-shot example; model usage statistics and document recognition quality (advanced blocks require `models` and full mode) |
 
 ### Document scanning
 
@@ -119,14 +125,14 @@ the document text manually.
   computer you can choose an image; manual text input is hidden in a collapsible block.
 - After choosing a photo the server stores the image in `data/uploads/ocr/`, optionally runs
   `tesseract` and keeps the partial OCR text and heuristic fields. It matches a student by name,
-  group and school; Russian names are understood with gender and case endings:
+  class, subject groups and school; Russian names are understood with gender and case endings:
   «Виктории Вересаевой» → «Виктория Вересаева».
 - Then a model is called automatically: if the installed model has a projector (`mmproj`), the
   photo is sent to the vision model (the active vision model is preferred by default). The model
   analyses the image itself — layout and reading order, headings, logo/emblem, seals, stamps,
   signatures and dates — detects the document type and issuing organisation, writes a detailed
   verdict on the document (3–5 sentences: document type, organisation, student's full name in the
-  nominative case, group, event, result, subject, level and date), determines a meaningful
+  nominative case, class, event, result, subject, level and date), determines a meaningful
   event/contest/course title and the remaining fields, and returns fields and the full recognised
   text. A document rotated by 90°/180° or tilted is mentally straightened by the model, and text
   under a seal, stamp or signature is read from visible fragments and reconstructed. OCR text is
@@ -140,7 +146,7 @@ the document text manually.
   collapsible block, the status "Document added to gallery and portfolio: <name>" and an
   "Open student" button. If no student is matched automatically, a student selector is shown —
   choosing a student adds the document immediately without a separate button. If the student is not
-  in the database yet, the "Student not in the database? Create a new one" form (full name, group,
+  in the database yet, the "Student not in the database? Create a new one" form (full name, class,
   school) creates the student with the name in the nominative case and attaches the document to
   their gallery and portfolio immediately.
 - Before upload the photo's EXIF orientation is applied, and landscape photos from mobile devices
@@ -160,7 +166,7 @@ the document text manually.
   open a scan in the scanner and download the student's documents (CSV) or photos (ZIP).
 - **Separate document export:** `documents.csv` is the table of recognised documents with fields,
   summary, text, model and application status; `ocr-images.zip` contains the document photos. Both
-  exports accept student filters (`q`, `group`) or a specific student (`student_id`).
+  exports accept student filters (`q`, `group` — class) or a specific student (`student_id`).
 - **Model statistics** are collected automatically on every AI call. In Settings (with the `models`
   permission) you see overall figures, breakdowns by model, source, model × source pair and recent
   calls; a separate panel shows document recognition quality (calls, errors, JSON rate, speed,
@@ -168,17 +174,25 @@ the document text manually.
 
 ### Students and grades
 
-- The Students table has an **"Add student"** button (permission `import`): full name, group,
-  school, grade, e-mail and optional external ID. The student profile can be edited or the student
-  deleted together with their records.
+- The Students table has an **"Add student"** button (permission `import`): full name, class,
+  school, grade, e-mail and optional external ID. The student profile can be edited (including the
+  **class** and **subject groups** such as "English — Group 1", "Computer Science — Group 2") or
+  the student deleted together with their records. Subject groups are shown in the table, student
+  card, search, import/export and AI context.
 - A grade can be entered from the table ("Grade" button) or from the student card ("Add grade"):
   the modal opens on the "Grade" type, just pick a subject and a grade 2–5. The card has a grade
   journal with date, subject, comment and deletion; the average grade per student, subject and
-  group is recalculated automatically and shown in the table ("Avg. grade"), card, overview and
+  class is recalculated automatically and shown in the table ("Avg. grade"), card, overview and
   statistics.
 - For the official characteristic, family details are entered in the student profile as fields:
   mother, father, siblings, upbringing/living conditions plus an optional free-text note. They are
   stored in the card and passed to the characteristic prompt.
+- In **Settings** you can paste an **example of an official characteristic** or attach a whole
+  document (DOCX, ODT, RTF, HTML, TXT, MD, etc.): the server extracts the text and, unless you
+  disable anonymisation, replaces personal data (full names, initials, patronymics and surnames →
+  `[ФИО]`, birth dates → `[ДАТА РОЖДЕНИЯ]`, street with house/apartment → `[АДРЕС]`; organisations,
+  classes and ordinary event dates stay intact). The sample is stored for generation style and
+  structure.
 
 ### Model priority
 
@@ -220,6 +234,8 @@ how to treat absences, portfolio levels, behaviour and meals and forbids inventi
 - In the student profile, family details are entered in clear fields: mother, father, siblings,
   upbringing/living conditions and an extra free-text note; they appear in the card, AI context and
   official characteristic.
+- In **Settings** the official characteristic example remains available in simple mode (with the
+  `models` permission); the server anonymises names before saving.
 - On narrow screens the navbar wraps into two rows: logo and buttons on top, tabs below with
   horizontal scrolling and automatic scrolling to the active tab; the header stays sticky. Tables
   scroll horizontally, inputs and buttons are larger, and modals take the full screen.
@@ -249,11 +265,11 @@ are Argon2 hashes; everyone can change their own password by clicking their name
 
 | Permission | Allows |
 |---|---|
-| `view` | Overview, students, cards, statistics, reading columns, scan history, benchmarks and models |
+| `view` | Overview, students, cards, statistics, reading columns and the characteristic example, scan history, benchmarks and models |
 | `analyze` | AI requests and document recognition (`/ocr/analyze`) |
 | `import` | Import, demo data, create/delete students, journal records and grades, student profile, OCR scan/parse/apply/delete and rating results, editing columns |
 | `export` | Download CSV and the document photo archive |
-| `models` | Engine, download/activate/delete models, generation parameters, model usage statistics, start/rate/regenerate/delete benchmarks |
+| `models` | Engine, download/activate/delete models, generation parameters, the official characteristic example, model usage statistics, start/rate/regenerate/delete benchmarks |
 | `users` | Manage users and write settings |
 
 - Role **admin** has every permission; role **user** has the checked ones.
@@ -268,12 +284,14 @@ are Argon2 hashes; everyone can change their own password by clicking their name
   activities and analyses first. **Download template** gives a CSV with an example row of every
   record type.
 - **Columns and values are in Russian** (English aliases are accepted too): `ID ученика`, `ФИО`,
-  `Группа`, `Эл. почта`, `Дата рождения`, `Адрес`, `Семья`, `Школа`, `Тип записи`, `Предмет`,
-  `Название`, `Дата`, `Балл`, `Макс. балл`, `Оценка`, `Статус`, `Время, мин`,
+  `Класс`, `Группы по предметам`, `Эл. почта`, `Дата рождения`, `Адрес`, `Семья`, `Школа`,
+  `Тип записи`, `Предмет`, `Название`, `Дата`, `Балл`, `Макс. балл`, `Оценка`, `Статус`, `Время, мин`,
   `Пропущено уроков`, `Причина пропуска`, `Уважительная`, `Категория`, `Уровень / оплата`,
-  `Комментарий`. Custom column headers (title or key) are also read and exported.
-- **Export**: *Download table (CSV)* saves exactly the table on screen (current search, group
-  filter and sort), including school and custom columns; *Download all records* exports every
+  `Комментарий`. `Группы по предметам` are written as `English: Group 1; Computer Science: Group 2`
+  (the template shows the format); aliases `group`/`группа`/`class`/`класс` are accepted for the
+  class. Custom column headers (title or key) are also read and exported.
+- **Export**: *Download table (CSV)* saves exactly the table on screen (current search, class
+  filter and sort), including subject groups, school and custom columns; *Download all records* exports every
   record in the same Russian format the importer reads, so a file can be edited in Excel and
   uploaded back. *Download documents (CSV)* and *Download photos (ZIP)* export recognised documents
   and their photos separately. The Analysis tab exports AI analysis history. Files are UTF-8 with
@@ -334,11 +352,14 @@ GET/POST /api/v1/users               PUT/DELETE /api/v1/users/{id}      (permiss
 GET  /api/v1/export/students.csv?q=&group=&sort=   /activities.csv   /analyses.csv   (permission: export)
 GET  /api/v1/export/documents.csv?student_id=&q=&group=   /ocr-images.zip?…   (permission: export)
 GET  /api/v1/usage/stats             model usage statistics (permission: models)
+GET  /api/v1/characteristic-example  official characteristic example (permission: view)
+POST/DELETE /api/v1/characteristic-example   save (anonymises by default, anonymize=false keeps text)/delete (permission: models)
+POST /api/v1/characteristic-example/document  upload a document (DOCX, ODT, RTF, TXT…) as an example (permission: models)
 GET  /api/v1/import/template.csv     POST /api/v1/students/{id}/records     DELETE /api/v1/records/{id}   (permission: import)
 GET  /api/v1/stats?group=            data for the Statistics tab
 GET  /api/v1/engine/status           POST /api/v1/engine/install        (install: models)
-GET  /api/v1/overview | /groups
-GET  /api/v1/students                /{id}  /{id}/context
+GET  /api/v1/overview | /groups      overview; list of classes
+GET  /api/v1/students                /{id}  /{id}/context (class and subject_groups)
 POST /api/v1/students                create a student (permission: import)
 DELETE /api/v1/students/{id}         delete a student (permission: import)
 POST /api/v1/students/{id}/profile   edit student profile (permission: import)
@@ -384,7 +405,9 @@ docker build -t <registry>/eduquery:latest .
 
 Requires Rust ≥ 1.80. Layout: `src/llm.rs` — llama-server management, `src/server.rs` — HTTP API
 and permissions, `src/models.rs` — catalog and downloads, `src/bench.rs` — benchmarks and usage
-journal, `src/ocr.rs` — OCR, vision recognition, parsing and document application, `src/columns.rs` — custom columns,
+journal, `src/ocr.rs` — OCR, vision recognition, parsing and document application, `src/anonymize.rs` —
+deterministic anonymisation for the characteristic example, `src/doc_text.rs` — text extraction from
+uploaded documents, `src/columns.rs` — custom columns,
 `src/users.rs` / `auth.rs` — accounts, permissions, limits and sessions, `src/admin_api.rs` —
 users, CSV and ZIP export, model usage statistics, engine, `src/students.rs` / `analysis.rs` / `labels.rs` — data, Russian labels
 and prompts, `web/assets/app.js`, `stats.js`, `ocr.js` — client logic and scanning, `web/` — the UI.

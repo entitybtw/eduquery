@@ -3,12 +3,15 @@
 //! Веб-интерфейс, инференс через llama-server (llama.cpp, скачивается автоматически), SQLite-хранилище.
 //! Разворачивается через Docker Compose.
 
+mod admin_api;
 mod analysis;
+mod anonymize;
 mod auth;
 mod bench;
 mod columns;
 mod config;
 mod db;
+mod doc_text;
 mod llm;
 mod models;
 mod ocr;
@@ -17,7 +20,6 @@ mod server;
 mod students;
 mod users;
 mod labels;
-mod admin_api;
 
 use anyhow::Result;
 use std::net::SocketAddr;

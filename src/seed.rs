@@ -12,7 +12,7 @@ use rusqlite::params;
 use crate::columns;
 use crate::db::Db;
 
-const GROUPS: &[&str] = &["ИП-21", "ИП-22", "БИТ-21", "БИТ-22", "ПО-23"];
+const CLASSES: &[&str] = &["7А", "7Б", "8А", "8Б", "9А"];
 const SCHOOLS: &[&str] = &[
     "МБОУ «Школа № 12 г. Примерска»",
     "ГБОУ «Гимназия № 3 г. Примерска»",
@@ -62,6 +62,7 @@ pub fn seed(db: &Db) -> Result<usize> {
 
     conn.execute("DELETE FROM analyses", [])?;
     conn.execute("DELETE FROM activities", [])?;
+    conn.execute("DELETE FROM student_groups", [])?;
     conn.execute("DELETE FROM students", [])?;
 
     let mut total_activities = 0usize;
@@ -77,7 +78,7 @@ pub fn seed(db: &Db) -> Result<usize> {
         let last = if male_student { last_base.to_string() } else { format!("{last_base}а") };
         let full_name = format!("{first} {last}");
         let external_id = format!("STU-{:04}", 1001 + i);
-        let group = GROUPS[rng.gen_range(0..GROUPS.len())];
+        let class_name = CLASSES[rng.gen_range(0..CLASSES.len())];
         let grade = rng.gen_range(1..=4);
         let email = format!(
             "{}.{}@edu.local",
@@ -141,10 +142,27 @@ pub fn seed(db: &Db) -> Result<usize> {
         conn.execute(
             "INSERT INTO students(external_id, full_name, group_name, email, grade, birth_date, address, family, school)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![external_id, full_name, group, email, grade, birth_date, address, family, school],
+            params![external_id, full_name, class_name, email, grade, birth_date, address, family, school],
         )?;
         let student_id = conn.last_insert_rowid();
         let _ = columns::apply_defaults_conn(&conn, student_id);
+
+        // Группы по предметам: иностранный язык и информатика делятся на подгруппы.
+        let english_group = format!("Группа {}", rng.gen_range(1..=2));
+        let informatics_group = format!("Группа {}", rng.gen_range(1..=2));
+        for (pos, (subject, group_name)) in [
+            ("Английский язык", english_group.as_str()),
+            ("Информатика", informatics_group.as_str()),
+        ]
+        .iter()
+        .enumerate()
+        {
+            conn.execute(
+                "INSERT INTO student_groups(student_id, subject, group_name, position)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![student_id, subject, group_name, pos as i64],
+            )?;
+        }
 
         let n_tasks = rng.gen_range(8..26);
         for t in 0..n_tasks {

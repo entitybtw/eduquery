@@ -188,18 +188,25 @@ pub async fn start_benchmark(
                 params.system_prompt.clone()
             }
         });
-    let example_input = req
-        .example_input
-        .clone()
-        .unwrap_or_else(|| params.example_input.clone())
-        .trim()
-        .to_string();
-    let example_answer = req
-        .example_answer
-        .clone()
-        .unwrap_or_else(|| params.example_answer.clone())
-        .trim()
-        .to_string();
+    let (example_input, example_answer) =
+        if mode == "characteristic" && req.example_input.is_none() && req.example_answer.is_none() {
+            if let Some((input, answer)) = analysis::characteristic_example_messages(&state.db) {
+                (input, answer)
+            } else {
+                (params.example_input.clone(), params.example_answer.clone())
+            }
+        } else {
+            (
+                req.example_input
+                    .clone()
+                    .unwrap_or_else(|| params.example_input.clone()),
+                req.example_answer
+                    .clone()
+                    .unwrap_or_else(|| params.example_answer.clone()),
+            )
+        };
+    let example_input = example_input.trim().to_string();
+    let example_answer = example_answer.trim().to_string();
     params.system_prompt = system.clone();
     params.example_input = example_input.clone();
     params.example_answer = example_answer.clone();
@@ -969,12 +976,12 @@ pub async fn regenerate_result(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
 ) -> Response {
-    let row: Option<(i64, String, String, String, String, String, String, String, String)> = {
+    let row: Option<(i64, String, String, String, String, String, String, String, String, String)> = {
         let conn = state.db.conn();
         match conn
             .query_row(
                 "SELECT x.run_id, x.model_id, x.model_name, x.status, r.prompt, r.system_prompt,
-                        r.example_input, r.example_answer, r.params_json
+                        r.example_input, r.example_answer, r.params_json, r.mode
                  FROM benchmark_results x JOIN benchmark_runs r ON r.id = x.run_id
                  WHERE x.id = ?1",
                 rusqlite::params![id],
@@ -989,6 +996,7 @@ pub async fn regenerate_result(
                         r.get(6)?,
                         r.get(7)?,
                         r.get(8)?,
+                        r.get(9)?,
                     ))
                 },
             )
@@ -998,9 +1006,19 @@ pub async fn regenerate_result(
             Err(e) => return bench_err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
         }
     };
-    let Some((run_id, model_id, model_name, status, prompt, system, ex_in, ex_out, params_json)) = row else {
+    let Some((run_id, model_id, model_name, status, prompt, system, mut ex_in, mut ex_out, params_json, mode)) = row else {
         return bench_err("результат не найден", StatusCode::NOT_FOUND);
     };
+    if mode == "characteristic" && ex_in.trim().is_empty() && ex_out.trim().is_empty() {
+        if let Some((input, answer)) = analysis::characteristic_example_messages(&state.db) {
+            ex_in = input;
+            ex_out = answer;
+            let _ = state.db.conn().execute(
+                "UPDATE benchmark_runs SET example_input = ?1, example_answer = ?2 WHERE id = ?3",
+                rusqlite::params![ex_in, ex_out, run_id],
+            );
+        }
+    }
     if status == "running" {
         return bench_err("ответ уже генерируется — дождитесь окончания", StatusCode::CONFLICT);
     }

@@ -1,6 +1,6 @@
 [package]
 name = "eduquery"
-version = "0.6.0"
+version = "0.7.1"
 edition = "2021"
 rust-version = "1.80"
 description = "Локальная LLM-платформа для анализа учебной деятельности учеников"
@@ -35,6 +35,7 @@ sha2 = "0.10"
 argon2 = "0.5"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 base64 = "0.22"
+quick-xml = { version = "0.38.4", default-features = false }
 
 [profile.release]
 opt-level = 3

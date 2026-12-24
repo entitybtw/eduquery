@@ -121,7 +121,7 @@ function renderStats() {
   const t = d.totals;
   const mealsPct = t.meals ? (t.meals_eaten / t.meals) * 100 : null;
   $('stCards').innerHTML = [
-    ['Учеников', t.students, d.group ? 'в выбранной группе' : 'всего'],
+    ['Учеников', t.students, d.group ? 'в выбранном классе' : 'всего'],
     ['Средняя оценка', fmt1(t.avg_grade), 'по 5-балльной шкале'],
     ['Пропущено уроков', t.absences, `без уважительной причины: ${t.absences_unexcused}`],
     ['Портфолио', t.portfolio, 'грамоты, достижения, благодарности'],

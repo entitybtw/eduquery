@@ -43,7 +43,8 @@ function toast(msg, kind = '') {
 
 async function api(path, opts = {}) {
   const o = Object.assign({ headers: {} }, opts);
-  if (o.body && typeof o.body !== 'string') {
+  const isForm = typeof FormData !== 'undefined' && o.body instanceof FormData;
+  if (o.body && typeof o.body !== 'string' && !isForm) {
     o.headers['Content-Type'] = 'application/json';
     o.body = JSON.stringify(o.body);
   }
@@ -261,6 +262,7 @@ function tab(name) {
   if (name === 'models') { loadModels(); loadEngine(); }
   if (name === 'settings') {
     loadParams();
+    loadCharacteristicExample();
     if (can('models')) { loadUsageStats(); loadOcrStats(); }
   }
   if (name === 'users') loadUsers();
@@ -410,7 +412,7 @@ async function loadOverview() {
       ['Питание', o.meals ? Math.round((o.meals_eaten / o.meals) * 100) + '%' : '—', 'дней, когда питались'],
     ].map(([k, v, s]) => `<div class="card"><div class="k">${k}</div><div class="v">${v}</div><div class="s">${s}</div></div>`).join('');
 
-    $('ovGroups').innerHTML = o.top_groups.length ? `<table><thead><tr><th>Группа</th><th class="num">Чел.</th><th class="num">Результат</th><th style="width:120px"></th></tr></thead><tbody>` +
+    $('ovGroups').innerHTML = o.top_groups.length ? `<table><thead><tr><th>Класс</th><th class="num">Чел.</th><th class="num">Результат</th><th style="width:120px"></th></tr></thead><tbody>` +
       o.top_groups.map((g) => `<tr>
         <td>${esc(g.group_name)}</td>
         <td class="num">${g.students}</td>
@@ -472,7 +474,7 @@ async function loadStudents() {
       state.columnTemplates = colRes.templates || [];
     }
 
-    // Группы для фильтра (загружаем один раз и кешируем опции).
+    // Классы для фильтра (загружаем один раз и кешируем опции).
     if (!$('fGroup').dataset.loaded) {
       const gr = await api('/api/v1/groups');
       const sel = $('fGroup');
@@ -514,7 +516,7 @@ async function loadStudents() {
         </tr></thead><tbody>` +
         state.students.map((s) => `<tr>
           <td><b>${esc(s.full_name)}</b><br><span class="mono">${esc(s.external_id)}</span></td>
-          <td>${esc(s.group_name) || '—'}</td>
+          <td>${esc(s.group_name) || '—'}${subjectGroupsInline(s)}</td>
           <td class="num"><b>${s.avg_grade != null ? (Math.round(s.avg_grade * 10) / 10).toString().replace('.', ',') : '—'}</b></td>
           <td class="num">${s.portfolio}</td>
           <td style="text-align:right;white-space:nowrap">
@@ -525,7 +527,7 @@ async function loadStudents() {
     } else {
       $('studentsList').innerHTML = `<div class="list table-wrap"><table>
         <thead><tr>
-          <th>Ученик</th><th>Группа</th><th>Школа</th>
+          <th>Ученик</th><th>Класс</th><th>Школа</th>
           <th class="num" title="Средний балл по выставленным оценкам">Ср. балл</th><th class="num">Результат</th>
           <th class="num" title="Пропущено уроков (без уважительной причины)">Пропуски</th>
           <th class="num">Портфолио</th><th class="num" title="Замечания и нарушения">Замечания</th>
@@ -535,7 +537,7 @@ async function loadStudents() {
         </tr></thead><tbody>` +
         state.students.map((s) => `<tr>
           <td><b>${esc(s.full_name)}</b><br><span class="mono">${esc(s.external_id)}</span></td>
-          <td>${esc(s.group_name) || '—'}</td>
+          <td>${esc(s.group_name) || '—'}${subjectGroupsInline(s)}</td>
           <td class="family-cell" title="${esc(s.school || '')}">${esc(s.school || '—')}</td>
           <td class="num">${s.avg_grade != null ? (Math.round(s.avg_grade * 10) / 10).toString().replace('.', ',') : '—'}</td>
           <td class="num">${pct(s.avg_ratio)}</td>
@@ -561,6 +563,18 @@ async function loadStudents() {
   } catch (e) {
     toast('Ошибка загрузки учеников: ' + e.message, 'err');
   }
+}
+
+function subjectGroupsText(groups) {
+  return (groups || [])
+    .filter((g) => g && String(g.subject || '').trim() && String(g.group_name || '').trim())
+    .map((g) => `${g.subject}: ${g.group_name}`)
+    .join('; ');
+}
+
+function subjectGroupsInline(s) {
+  const text = subjectGroupsText(s.subject_groups);
+  return text ? `<br><span class="muted sg-inline">${esc(text)}</span>` : '';
 }
 
 function syncStudentSelects() {
@@ -593,7 +607,7 @@ async function openStudent(id) {
     const d = await api('/api/v1/students/' + id);
     const s = d.summary;
     state.currentStudent = d;
-    $('sdTitle').innerHTML = `${esc(s.full_name)} <span class="muted">${esc(s.external_id)} · ${esc(s.group_name)}</span>`;
+    $('sdTitle').innerHTML = `${esc(s.full_name)} <span class="muted">${esc(s.external_id)}${s.group_name ? ' · ' + esc(s.group_name) : ''}</span>`;
 
     const maxRatio = Math.max(...d.timeline.map((t) => t.count), 1);
     const spark = d.timeline.length ? `<div class="spark">` + d.timeline.map((t) =>
@@ -620,6 +634,9 @@ async function openStudent(id) {
     }
 
     const famRows = [];
+    if (s.group_name) famRows.push(['Класс', s.group_name]);
+    const sgText = subjectGroupsText(s.subject_groups);
+    if (sgText) famRows.push(['Группы по предметам', sgText]);
     if (s.school) famRows.push(['Школа', s.school]);
     if (s.birth_date) famRows.push(['Дата рождения', s.birth_date]);
     if (s.address) famRows.push(['Адрес', s.address]);
@@ -794,6 +811,7 @@ async function openProfile(id) {
     $('pfSiblings').value = fam.siblings;
     $('pfLiving').value = fam.living;
     $('pfFamily').value = fam.extra;
+    renderProfileSubjectGroups(s.subject_groups || []);
     renderProfileCustom(s.custom || {});
     const delBtn = $('pfDeleteBtn');
     if (delBtn) delBtn.style.display = can('import') ? '' : 'none';
@@ -805,6 +823,34 @@ async function openProfile(id) {
 }
 
 function closeProfile() { $('mProfile').classList.remove('on'); }
+
+function renderProfileSubjectGroups(groups) {
+  const box = $('pfSubjectGroups');
+  if (!box) return;
+  box.innerHTML = '';
+  (groups || []).forEach((g) => addProfileSubjectGroup(g.subject || '', g.group_name || ''));
+}
+
+function addProfileSubjectGroup(subject, group) {
+  const box = $('pfSubjectGroups');
+  if (!box) return;
+  const row = document.createElement('div');
+  row.className = 'sg-row pf-sg-row';
+  row.innerHTML = `<input class="pf-sg-subject" placeholder="Предмет (например, Английский язык)" value="${esc(subject || '')}">
+    <input class="pf-sg-group" placeholder="Группа (например, Группа 1)" value="${esc(group || '')}">
+    <button class="b b-sm b-r" type="button" title="Удалить группу" onclick="this.closest('.pf-sg-row').remove()">×</button>`;
+  box.appendChild(row);
+}
+
+function collectProfileSubjectGroups() {
+  const out = [];
+  document.querySelectorAll('#pfSubjectGroups .pf-sg-row').forEach((row) => {
+    const subject = (row.querySelector('.pf-sg-subject')?.value || '').trim();
+    const group_name = (row.querySelector('.pf-sg-group')?.value || '').trim();
+    if (subject && group_name) out.push({ subject, group_name });
+  });
+  return out;
+}
 
 function openNewStudent() {
   if (!can('import')) { toast('Нет прав для добавления учеников', 'err'); return; }
@@ -910,6 +956,7 @@ async function saveProfile() {
     address: $('pfAddress').value.trim(),
     family: composeFamilyFields(),
     custom,
+    subject_groups: collectProfileSubjectGroups(),
   };
   const g = Math.round(+$('pfGrade').value || 0);
   if (g >= 1 && g <= 11) body.grade = g;
@@ -1535,6 +1582,142 @@ function clearExample() {
   $('pExampleIn').value = '';
   $('pExampleOut').value = '';
   toast('Пример очищен — не забудьте сохранить параметры', 'ok');
+}
+
+function ceAnonymize() {
+  const el = $('ceAnon');
+  return el ? el.checked : true;
+}
+
+function updateCharacteristicExampleUi() {
+  const on = ceAnonymize();
+  const btn = $('ceSaveBtn');
+  if (btn) btn.textContent = on ? 'Обезличить и сохранить' : 'Сохранить без обезличивания';
+  const warn = $('ceWarn');
+  if (warn) warn.style.display = on ? 'none' : '';
+}
+
+function ceStatsText(r) {
+  if (!r || r.anonymized === false) return '';
+  const total = r.replacements || 0;
+  if (!total) return ' Персональные данные в тексте не найдены.';
+  const names = r.name_replacements || 0;
+  const dates = r.birth_date_replacements || 0;
+  const addr = r.address_replacements || 0;
+  return ` Обезличено фрагментов: ${total} (ФИО: ${names}, даты рождения: ${dates}, адреса: ${addr}).`;
+}
+
+function ceConfirmNoAnonymize() {
+  if (ceAnonymize()) return true;
+  return confirm('Сохранить пример без обезличивания? В тексте останутся реальные ФИО, даты рождения и адреса.');
+}
+
+async function loadCharacteristicExample() {
+  updateCharacteristicExampleUi();
+  const el = $('ceText');
+  if (!el) return;
+  try {
+    const r = await api('/api/v1/characteristic-example');
+    el.value = r.text || '';
+  } catch (e) {
+    const msg = $('ceMsg');
+    if (msg) {
+      msg.className = 'output';
+      msg.innerHTML = '<span style="color:var(--bad)">' + esc(e.message) + '</span>';
+    }
+  }
+}
+
+async function saveCharacteristicExample() {
+  const el = $('ceText');
+  const msg = $('ceMsg');
+  const text = (el && el.value.trim()) || '';
+  if (!text) {
+    if (msg) {
+      msg.className = 'output';
+      msg.innerHTML = '<span style="color:var(--bad)">Вставьте текст примера характеристики</span>';
+    }
+    return;
+  }
+  if (!ceConfirmNoAnonymize()) return;
+  const anonymize = ceAnonymize();
+  try {
+    const r = await api('/api/v1/characteristic-example', { method: 'POST', body: { text, anonymize } });
+    if (el) el.value = r.text || '';
+    if (msg) {
+      msg.className = 'output';
+      msg.innerHTML = r.anonymized === false
+        ? '<span style="color:var(--warn)">Пример сохранён без обезличивания — в нём остались персональные данные.</span>'
+        : `<span style="color:var(--ok)">Пример сохранён.${esc(ceStatsText(r))}</span>`;
+    }
+    toast(r.anonymized === false ? 'Пример сохранён без обезличивания' : 'Пример характеристики сохранён', 'ok');
+  } catch (e) {
+    if (msg) {
+      msg.className = 'output';
+      msg.innerHTML = '<span style="color:var(--bad)">' + esc(e.message) + '</span>';
+    }
+    toast('Ошибка: ' + e.message, 'err');
+  }
+}
+
+async function uploadCharacteristicDocument(input) {
+  const file = input && input.files && input.files[0];
+  if (!file) return;
+  const msg = $('ceMsg');
+  if (!ceConfirmNoAnonymize()) {
+    input.value = '';
+    return;
+  }
+  const anonymize = ceAnonymize();
+  if (msg) {
+    msg.className = 'output';
+    msg.innerHTML = `<span class="muted">Читаю документ «${esc(file.name)}»…</span>`;
+  }
+  try {
+    const form = new FormData();
+    form.append('file', file, file.name);
+    form.append('anonymize', anonymize ? 'true' : 'false');
+    const r = await api('/api/v1/characteristic-example/document', { method: 'POST', body: form });
+    const el = $('ceText');
+    if (el) el.value = r.text || '';
+    if (msg) {
+      msg.className = 'output';
+      const src = r.source ? ` из файла «${esc(r.source)}»` : '';
+      msg.innerHTML = r.anonymized === false
+        ? `<span style="color:var(--warn)">Пример сохранён${src} без обезличивания — в нём остались персональные данные.</span>`
+        : `<span style="color:var(--ok)">Пример сохранён${src}.${esc(ceStatsText(r))}</span>`;
+    }
+    toast('Документ загружен, пример сохранён', 'ok');
+  } catch (e) {
+    if (msg) {
+      msg.className = 'output';
+      msg.innerHTML = '<span style="color:var(--bad)">' + esc(e.message) + '</span>';
+    }
+    toast('Ошибка: ' + e.message, 'err');
+  } finally {
+    input.value = '';
+  }
+}
+
+async function deleteCharacteristicExample() {
+  if (!confirm('Удалить сохранённый пример характеристики?')) return;
+  const el = $('ceText');
+  const msg = $('ceMsg');
+  try {
+    await api('/api/v1/characteristic-example', { method: 'DELETE' });
+    if (el) el.value = '';
+    if (msg) {
+      msg.className = 'output';
+      msg.innerHTML = '<span style="color:var(--ok)">Пример удалён.</span>';
+    }
+    toast('Пример удалён', 'ok');
+  } catch (e) {
+    if (msg) {
+      msg.className = 'output';
+      msg.innerHTML = '<span style="color:var(--bad)">' + esc(e.message) + '</span>';
+    }
+    toast('Ошибка: ' + e.message, 'err');
+  }
 }
 
 // ─────────────────────────────── Анализ ───────────────────────────────
