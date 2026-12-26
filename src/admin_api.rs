@@ -1,6 +1,7 @@
 //! API управления: пользователи, экспорт таблиц, установка движка.
 
 use axum::{
+    body::Bytes,
     extract::{Path, Query, State},
     http::{header, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
@@ -904,16 +905,108 @@ pub async fn usage_stats(State(state): State<Arc<AppState>>) -> Response {
 
 // ─────────────────────────────── движок llama.cpp ───────────────────────────────
 
-pub async fn engine_status(State(state): State<Arc<AppState>>) -> Response {
-    Json(state.engine.install_status()).into_response()
+pub(crate) fn configured_variant(state: &AppState) -> (String, bool) {
+    if let Some(v) = state.db.get_setting("engine_variant") {
+        if !v.trim().is_empty() {
+            return (
+                crate::llm::normalize_engine_variant(&v),
+                false,
+            );
+        }
+    }
+    (crate::llm::env_engine_variant(), true)
 }
 
-pub async fn engine_install(State(state): State<Arc<AppState>>) -> Response {
-    if state.engine.installed() {
-        return Json(json!({"status": "already_installed"})).into_response();
+fn engine_variants() -> Value {
+    json!([
+        {"id": "cpu", "name": "CPU (стандартная сборка)", "hint": "только процессор, работает везде"},
+        {"id": "vulkan", "name": "Vulkan (GPU)", "hint": "NVIDIA, AMD и Intel через Vulkan"},
+        {"id": "cuda-12.8", "name": "CUDA 12.8 (NVIDIA)", "hint": "официальная сборка llama.cpp с CUDA 12.8"},
+        {"id": "cuda-13.5", "name": "CUDA 13.5 (NVIDIA)", "hint": "официальная сборка llama.cpp с CUDA 13.5"},
+        {"id": "rocm-10.0", "name": "ROCm 10.0 (AMD)", "hint": "официальная сборка llama.cpp для AMD ROCm"},
+        {"id": "sycl-fp16", "name": "SYCL FP16 (Intel)", "hint": "официальная сборка llama.cpp для Intel SYCL"}
+    ])
+}
+
+pub async fn engine_status(State(state): State<Arc<AppState>>) -> Response {
+    let mut v = state.engine.install_status();
+    let (variant, from_env) = configured_variant(&state);
+    v["variant"] = json!(variant);
+    v["variant_from_env"] = json!(from_env);
+    v["variants"] = engine_variants();
+    v["devices"] = json!(state.engine.devices());
+    Json(v).into_response()
+}
+
+#[derive(Deserialize, Default)]
+pub struct EngineSetVariantReq {
+    variant: String,
+}
+
+pub async fn engine_set_variant(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<EngineSetVariantReq>,
+) -> Response {
+    let raw = req.variant.trim();
+    if !raw.is_empty()
+        && (raw.len() > 40
+            || !raw
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+    {
+        return err("некорректный вариант сборки движка", StatusCode::BAD_REQUEST);
     }
-    match state.engine.start_install() {
-        Ok(()) => Json(json!({"status": "started"})).into_response(),
+    let variant = crate::llm::normalize_engine_variant(raw);
+    match state.db.set_setting("engine_variant", &variant) {
+        Ok(()) => Json(json!({"status": "ok", "variant": variant})).into_response(),
+        Err(e) => err(format!("ошибка сохранения: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+#[derive(Deserialize, Default)]
+pub struct EngineInstallReq {
+    #[serde(default)]
+    variant: Option<String>,
+    #[serde(default)]
+    force: bool,
+}
+
+pub async fn engine_install(
+    State(state): State<Arc<AppState>>,
+    body: Bytes,
+) -> Response {
+    let req: EngineInstallReq = if body.is_empty() {
+        EngineInstallReq::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(r) => r,
+            Err(e) => return err(format!("некорректное тело запроса: {e}"), StatusCode::BAD_REQUEST),
+        }
+    };
+    let variant = if let Some(v) = req.variant.as_deref() {
+        let raw = v.trim();
+        if !raw.is_empty()
+            && (raw.len() > 40
+                || !raw
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        {
+            return err("некорректный вариант сборки движка", StatusCode::BAD_REQUEST);
+        }
+        let norm = crate::llm::normalize_engine_variant(raw);
+        let _ = state.db.set_setting("engine_variant", &norm);
+        norm
+    } else {
+        configured_variant(&state).0
+    };
+    if state.engine.installed()
+        && !req.force
+        && state.engine.installed_variant() == variant
+    {
+        return Json(json!({"status": "already_installed", "variant": variant})).into_response();
+    }
+    match state.engine.start_install(&variant, true) {
+        Ok(()) => Json(json!({"status": "started", "variant": variant})).into_response(),
         Err(e) => err(e, StatusCode::CONFLICT),
     }
 }

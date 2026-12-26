@@ -50,7 +50,7 @@ EDUQUERY_HOST=127.0.0.1 EDUQUERY_PORT=18080 ./target/debug/eduquery
 | `EDUQUERY_N_THREADS` | `0` | потоки CPU, 0 — авто |
 | `EDUQUERY_N_CTX` | `8192` | размер контекста |
 | `EDUQUERY_ALLOW_REMOTE_DOWNLOAD` | `true` | разрешить скачивание движка и моделей |
-| `EDUQUERY_ENGINE_VARIANT` | пусто | `vulkan` для GPU |
+| `EDUQUERY_ENGINE_VARIANT` | пусто | сборка по умолчанию: `cpu` (пусто), `vulkan`, `cuda-12.8`, `cuda-13.5`, `rocm-10.0`, `sycl-fp16`; выбор в UI сохраняется в БД и приоритетнее ENV |
 | `EDUQUERY_ENGINE_URL` | — | прямая ссылка на архив llama.cpp |
 | `EDUQUERY_LLAMA_SERVER` | — | свой бинарник `llama-server` |
 | `EDUQUERY_HF_MIRROR` | — | зеркало Hugging Face для каталога |
@@ -130,6 +130,12 @@ node --check web/assets/ocr.js
 15. Убедиться, что после перезапуска активная модель восстановилась, а миграция старой БД
     добавила `school`, таблицы столбцов и OCR, `auto_applied`/`last_model_id`/`used_vision`,
     `regenerations`/`updated_at` и базовые столбцы.
+16. В «Настройках → llama.cpp: CPU и GPU» проверить сохранение `gpu_layers` (`auto`/`all`/`0`/
+    число), `gpu_device`, `gpu_split_mode`, `gpu_main`, `gpu_tensor_split` и ошибку на неверных
+    значениях; в «Модели → Движок llama.cpp» — список устройств, выбор сборки и переустановку;
+    в бенчмарке — выбор ускорения CPU/GPU и отображение `llama.cpp: gpu_layers=…` в деталях и
+    отчёте. На GPU-сборке (Vulkan/CUDA) убедиться, что `llama-server` реально получает
+    `-ngl`/`--device` и устройства видны в `/api/v1/engine/status`.
 
 ## Docker
 
@@ -150,6 +156,8 @@ stub-бинарник: `COPY` приносит старые mtime, и Cargo сч
 
 `docker-compose.yml` монтирует `./data` и задаёт лимит памяти. Для GigaChat Lightning поднимите
 `EDUQUERY_MEMORY_LIMIT` до `10g`/`12g`. При MTU хоста меньше 1500 задайте `EDUQUERY_MTU`.
+Для GPU в контейнере нужен NVIDIA Container Toolkit (или аналог) и `gpus: all` в compose;
+в образ добавлены `libvulkan1`, `libx11-6`, `libxext6`, `libxcb1` для Vulkan-сборки llama.cpp.
 
 ## Соглашения кода
 

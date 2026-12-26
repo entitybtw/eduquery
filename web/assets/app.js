@@ -1544,10 +1544,18 @@ async function loadParams() {
     $('pMaxTok').value = p.max_tokens;
     $('pCtx').value = p.n_ctx;
     $('pThreads').value = p.n_threads;
+    $('pGpuLayers').value = p.gpu_layers || 'auto';
+    $('pGpuDevice').value = p.gpu_device || '';
+    $('pGpuSplit').value = p.gpu_split_mode || '';
+    $('pGpuMain').value = p.gpu_main || 0;
+    $('pGpuTensor').value = p.gpu_tensor_split || '';
     $('pSeed').value = p.seed;
     $('pSystem').value = p.system_prompt || '';
     $('pExampleIn').value = p.example_input || '';
     $('pExampleOut').value = p.example_answer || '';
+    if (can('models')) {
+      api('/api/v1/engine/status').then((e) => { state.engine = e; updateGpuEngineUi(e); }).catch(() => {});
+    }
   } catch (e) {
     toast('Ошибка: ' + e.message, 'err');
   }
@@ -1563,6 +1571,11 @@ async function saveParams() {
     max_tokens: +$('pMaxTok').value,
     n_ctx: +$('pCtx').value,
     n_threads: +$('pThreads').value,
+    gpu_layers: $('pGpuLayers').value.trim() || 'auto',
+    gpu_device: $('pGpuDevice').value.trim(),
+    gpu_split_mode: $('pGpuSplit').value,
+    gpu_main: +$('pGpuMain').value || 0,
+    gpu_tensor_split: $('pGpuTensor').value.trim(),
     seed: +$('pSeed').value,
     system_prompt: $('pSystem').value,
     example_input: $('pExampleIn').value,
@@ -1574,6 +1587,8 @@ async function saveParams() {
     $('paramsMsg').innerHTML = '<span style="color:var(--ok)">Сохранено.</span>';
     toast('Параметры сохранены', 'ok');
   } catch (e) {
+    $('paramsMsg').className = 'output';
+    $('paramsMsg').innerHTML = '<span style="color:var(--bad)">' + esc(e.message) + '</span>';
     toast('Ошибка: ' + e.message, 'err');
   }
 }
@@ -2020,12 +2035,20 @@ function renderBenchSystem(sys) {
     ? sys.gpus.map((g) => `${esc(g.name)}${g.memory_mb ? ' · ' + fmtBm(g.memory_mb, 0) + ' МБ' : ''}${g.driver ? ' · драйвер ' + esc(g.driver) : ''}`).join('<br>')
     : '<span class="muted">не используется / не обнаружено</span>';
   const models = (sys.models || []);
+  const eng = sys.engine || {};
+  const engDevices = (eng.devices || []).length
+    ? eng.devices.map((d) => `<code>${esc(d.id || '')}</code> ${esc(d.name || '')}`).join('<br>')
+    : '<span class="muted">GPU-устройства не обнаружены (сборка CPU или нет доступа)</span>';
+  const engLine = `сборка <b>${esc(eng.installed_variant || eng.variant || '—')}</b>` +
+    (eng.variant && eng.installed_variant && eng.variant !== eng.installed_variant ? ` · выбрана ${esc(eng.variant)}` : '') +
+    `<br>${engDevices}`;
   const rows = [
     ['Версия приложения', `<b>eduquery ${esc(sys.app_version || '—')}</b>`],
     ['ОС и ядро', `${esc(sys.os || '—')} · ядро ${esc(sys.kernel || '—')} · ${esc(sys.arch || '—')}`],
     ['Процессор', `${esc(sys.cpu_model || '—')} · ${sys.cpu_cores != null ? sys.cpu_cores + ' ядер' : 'ядра ?'} / ${sys.cpu_threads != null ? sys.cpu_threads + ' потоков' : 'потоки ?'}`],
     ['Оперативная память', `${fmtBm(sys.ram_total_mb, 0)} МБ всего · ${fmtBm(sys.ram_available_mb, 0)} МБ свободно`],
-    ['GPU', gpus],
+    ['GPU (nvidia-smi)', gpus],
+    ['Движок llama.cpp', engLine],
     ['Объём на диске', `модели ${fmtBytes(sys.models_total_bytes || 0)} · движок ${fmtBytes(sys.engine_total_bytes || 0)} · RSS сервера ${sys.process_rss_mb != null ? fmtBm(sys.process_rss_mb) + ' МБ' : '—'}`],
   ];
   const modelsHtml = models.length
@@ -2179,6 +2202,14 @@ async function startBenchmark() {
     repeats: repeatsRaw,
     reference_facts: facts,
   };
+  const accel = $('bmAccel') ? $('bmAccel').value : '';
+  if (accel === 'cpu') {
+    body.params = { gpu_layers: '0', gpu_device: 'none', gpu_split_mode: '', gpu_main: 0, gpu_tensor_split: '' };
+  } else if (accel === 'gpu') {
+    body.params = { gpu_layers: 'auto', gpu_device: '', gpu_split_mode: '', gpu_main: 0, gpu_tensor_split: '' };
+  } else if (accel === 'gpu_all') {
+    body.params = { gpu_layers: 'all', gpu_device: '', gpu_split_mode: '', gpu_main: 0, gpu_tensor_split: '' };
+  }
   if (mode === 'custom') {
     body.prompt = $('bmPrompt').value.trim();
     if (!body.prompt) { toast('Введите запрос', 'err'); return; }
@@ -2247,6 +2278,18 @@ function benchResultCard(r, runId, repeats = 1) {
   </div>`;
 }
 
+function benchAccelLabel(params) {
+  if (!params) return 'llama.cpp: —';
+  const layers = params.gpu_layers || 'auto';
+  const dev = params.gpu_device || '';
+  const parts = [`gpu_layers=${layers}`];
+  if (dev) parts.push(`device=${dev}`);
+  if (params.gpu_split_mode) parts.push(`split=${params.gpu_split_mode}`);
+  if (params.gpu_main) parts.push(`main_gpu=${params.gpu_main}`);
+  if (params.gpu_tensor_split) parts.push(`tensor_split=${params.gpu_tensor_split}`);
+  return 'llama.cpp: ' + parts.join(', ');
+}
+
 function renderBenchDetail(run, results, scroll = true) {
   $('bmDetailPanel').style.display = '';
   $('bmDetailTitle').textContent = `Запуск #${run.id}: ${run.title}`;
@@ -2257,6 +2300,7 @@ function renderBenchDetail(run, results, scroll = true) {
   $('bmDetail').innerHTML = `<div class="bm-meta">
       <span class="tag tag-a">${esc(BM_MODES[run.mode] || run.mode)}</span>
       <span class="muted">${esc(fmtDate(run.created_at))}</span>
+      <span class="tag" title="Режим запуска llama-server">${esc(benchAccelLabel(params))}</span>
       <span class="muted">temp ${esc(params.temperature ?? '—')} · top-p ${esc(params.top_p ?? '—')} · max ${esc(params.max_tokens ?? '—')} ток.</span>
       ${run.repeats > 1 ? `<span class="muted" title="Первый прогон — прогрев, метрики — медиана прогретых">прогонов: ${run.repeats}</span>` : ''}
       ${run.error ? `<span class="tag tag-r">${esc(run.error)}</span>` : ''}
@@ -2646,19 +2690,44 @@ async function loadEngine() {
     state.engine = e;
     const ins = e.install || {};
     const canManage = can('models');
+    const variants = e.variants || [
+      { id: 'cpu', name: 'CPU (стандартная сборка)' },
+      { id: 'vulkan', name: 'Vulkan (GPU)' },
+    ];
+    const configured = e.variant || 'cpu';
+    const installedVar = e.installed_variant || (e.installed ? configured : '');
+    const devices = e.devices || [];
+    const devHtml = devices.length
+      ? devices.map((d) => `<code>${esc(d.id || 'device')}</code> — ${esc(d.name || '')}`).join('<br>')
+      : '<span class="muted">llama-server не видит GPU-устройств (сборка CPU или нет доступа к GPU)</span>';
+    updateGpuEngineUi(e);
+    const selectHtml = variants.map((v) =>
+      `<option value="${esc(v.id)}" ${v.id === configured ? 'selected' : ''}>${esc(v.name)}${v.hint ? ' — ' + esc(v.hint) : ''}</option>`).join('');
     if (e.installed) {
       $('engineTag').innerHTML = '<span class="tag tag-ok">установлен</span>';
-      box.innerHTML = `<div class="muted">Версия: <code>${esc(e.version || 'своя сборка')}</code>. Хранится в ./data/engine.</div>`;
+      const mismatch = installedVar && configured && installedVar !== configured;
+      box.innerHTML = `<div class="muted" style="margin-bottom:6px">Версия: <code>${esc(e.version || 'своя сборка')}</code> · установленная сборка: <b>${esc(installedVar || '—')}</b>. Хранится в ./data/engine.</div>
+        ${mismatch ? `<div class="notice">Установлена сборка «${esc(installedVar)}», но выбрана «${esc(configured)}». Переустановите движок, чтобы применить выбор.</div>` : ''}
+        <div class="fg"><label>Сборка llama.cpp</label>${canManage ? `<select id="engineVariantSel">${selectHtml}</select>` : `<b>${esc(configured)}</b>`}</div>
+        ${canManage ? `<div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+          <button class="b" onclick="saveEngineVariant()">Сохранить выбор</button>
+          <button class="b b-p" onclick="installEngine(true)">${mismatch || installedVar !== configured ? 'Переустановить выбранную сборку' : 'Переустановить движок'}</button>
+        </div>` : ''}
+        <div class="muted" style="margin-bottom:4px">Доступные устройства llama.cpp:</div>
+        <div style="margin-bottom:6px">${devHtml}</div>
+        ${ins.status === 'running' ? `<div class="busy"><div class="spin"></div>${esc(ins.stage || 'Установка')} — прогресс в полосе сверху</div>` : ''}
+        ${ins.status === 'error' ? `<div class="notice">Прошлая попытка не удалась: ${esc(ins.error || '')}</div>` : ''}`;
     } else if (ins.status === 'running') {
       $('engineTag').innerHTML = '<span class="tag tag-w">установка…</span>';
       box.innerHTML = '<div class="busy"><div class="spin"></div>' + esc(ins.stage || 'Установка') + ' — прогресс в полосе сверху</div>';
     } else {
       $('engineTag').innerHTML = '<span class="tag tag-r">не установлен</span>';
-      box.innerHTML = `<p class="muted" style="margin-bottom:10px">Для работы ИИ нужен движок llama.cpp (около 25 МБ, скачивается с GitHub).</p>` +
+      box.innerHTML = `<p class="muted" style="margin-bottom:10px">Для работы ИИ нужен движок llama.cpp (около 25 МБ, скачивается с GitHub). Выберите сборку: CPU подойдёт везде, Vulkan/CUDA — для видеокарты.</p>` +
+        `<div class="fg"><label>Сборка llama.cpp</label>${canManage ? `<select id="engineVariantSel">${selectHtml}</select>` : `<b>${esc(configured)}</b>`}</div>` +
         (ins.status === 'error' ? `<div class="notice">Прошлая попытка не удалась: ${esc(ins.error || '')}</div>` : '') +
         (!e.can_download ? '<div class="notice">Загрузка из сети отключена администратором.</div>' : '') +
         (canManage && e.can_download
-          ? '<button class="b b-p" onclick="installEngine()">Установить llama.cpp</button>'
+          ? '<button class="b b-p" onclick="installEngine(false)">Установить llama.cpp</button>'
           : (canManage ? '' : '<div class="muted">Обратитесь к администратору.</div>'));
     }
   } catch (err) {
@@ -2666,10 +2735,45 @@ async function loadEngine() {
   }
 }
 
-async function installEngine() {
+function updateGpuEngineUi(e) {
+  const info = $('gpuEngineInfo');
+  const dl = $('pGpuDeviceList');
+  const eng = (e && e.engine) || e || {};
+  if (dl) {
+    const opts = ['<option value="none">none — не использовать GPU</option>'];
+    ((eng.devices) || []).forEach((d) => {
+      if (d.id) opts.push(`<option value="${esc(d.id)}">${esc(d.id)} — ${esc(d.name || '')}</option>`);
+    });
+    dl.innerHTML = opts.join('');
+  }
+  if (info && eng) {
+    const variant = eng.installed_variant || eng.variant || '—';
+    const configured = eng.variant || '—';
+    const devices = (eng.devices || []).map((d) => `${d.id || ''} ${d.name || ''}`.trim()).filter(Boolean);
+    info.innerHTML = `Сборка: <b>${esc(variant)}</b>${configured !== variant ? ` (выбрана ${esc(configured)})` : ''}<br>` +
+      `Устройства: ${devices.length ? devices.map((x) => `<code>${esc(x)}</code>`).join(', ') : '<span class="muted">GPU не обнаружен (CPU или нет доступа)</span>'}`;
+  }
+}
+
+async function saveEngineVariant() {
+  const sel = $('engineVariantSel');
+  if (!sel) return;
   try {
-    await api('/api/v1/engine/install', { method: 'POST' });
-    toast('Установка началась', 'ok');
+    await api('/api/v1/engine/variant', { method: 'POST', body: { variant: sel.value } });
+    toast('Выбрана сборка движка: ' + sel.value, 'ok');
+    await loadEngine();
+    if (state.engine) updateGpuEngineUi(state.engine);
+  } catch (e) {
+    toast('Ошибка: ' + e.message, 'err');
+  }
+}
+
+async function installEngine(force = false) {
+  const sel = $('engineVariantSel');
+  const variant = (sel && sel.value) || (state.engine && state.engine.variant) || 'cpu';
+  try {
+    await api('/api/v1/engine/install', { method: 'POST', body: { variant, force: !!force } });
+    toast('Установка движка (' + variant + ') началась', 'ok');
     state.prevEngineRunning = true;
     await pollJobs();
     loadEngine();

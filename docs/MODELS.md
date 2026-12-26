@@ -121,14 +121,30 @@ EDUQUERY_HF_MIRROR=https://hf-mirror.com
 `GET /api/v1/engine/status`; в UI он показывается полосой сверху. Ошибка сохраняется и видна
 в панели «Движок llama.cpp».
 
-Переменные:
+Переменные и настройки:
 
-| Переменная | Значение |
+| Переменная / настройка | Значение |
 |---|---|
-| `EDUQUERY_ENGINE_VARIANT` | пусто — CPU, `vulkan` — GPU через Vulkan |
-| `EDUQUERY_ENGINE_URL` | прямая ссылка на `.tar.gz` с релизом (зеркало) |
-| `EDUQUERY_LLAMA_SERVER` | путь к своему `llama-server` |
+| `EDUQUERY_ENGINE_VARIANT` | вариант по умолчанию, если выбор не сохранён в БД: пусто/`cpu`, `vulkan`, `cuda-12.8`, `cuda-13.5`, `rocm-10.0`, `sycl-fp16` |
+| Выбор сборки в UI/API | `POST /api/v1/engine/variant {"variant":"vulkan"}` сохраняет выбор в БД (приоритет над ENV); переустановка — `POST /api/v1/engine/install {"variant":"…","force":true}`. Старые `.so` заменяются атомарно через staging, запущенный `llama-server` останавливается |
+| `EDUQUERY_ENGINE_URL` | прямая ссылка на `.tar.gz` с релизом (зеркало) — работает для любой выбранной сборки |
+| `EDUQUERY_LLAMA_SERVER` | путь к своему `llama-server` (в статусе — сборка `custom`) |
 | `EDUQUERY_ALLOW_REMOTE_DOWNLOAD` | `false` полностью запрещает скачивание движка и моделей |
+| **Параметры llama.cpp** (`/api/v1/params` и «Настройки → llama.cpp: CPU и GPU») | `gpu_layers` (`auto` по умолчанию, `all`, `0` только CPU или число слоёв → `-ngl`), `gpu_device` (`--device`: пусто — авто, `none` — без GPU, `Vulkan0,CUDA0` и т. п.), `gpu_split_mode` (`none`/`layer`/`row`/`tensor` → `--split-mode`), `gpu_main` (`--main-gpu`), `gpu_tensor_split` (`--tensor-split`) |
+
+При смене `gpu_layers`, `gpu_device`, режима разделения или контекста/потоков запущенный
+`llama-server` перезапускается с новыми аргументами при следующем запросе. `GET
+/api/v1/engine/status` показывает выбранную и установленную сборки, список доступных сборок и
+устройства из `llama-server --list-devices`; `GET /api/v1/system/info` дублирует это в блоке
+`engine` (источник правды для GPU, даже если в контейнере нет `nvidia-smi`).
+
+**Требования для GPU:** для Vulkan — Vulkan-совместимый драйвер и ICD (в Docker — проброс GPU
+через NVIDIA Container Toolkit или эквивалент и `gpus: all`); для CUDA — CUDA-сборка llama.cpp
+и доступ к NVIDIA-устройствам; для AMD — ROCm. Если GPU-устройства не найдены, llama.cpp
+работает на CPU (сборка CPU или `gpu_layers=0` / `gpu_device=none`) — это видно в статусе
+движка. Бенчмарки поддерживают выбор ускорения (`CPU`, `GPU-авто`, `GPU-все слои`) и сохраняют
+`gpu_layers`/`gpu_device` в `params_json`, отчёте Markdown/JSON и истории, поэтому модели можно
+сравнивать на CPU и GPU.
 
 ## Офлайн-режим
 

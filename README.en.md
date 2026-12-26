@@ -324,7 +324,7 @@ are Argon2 hashes; everyone can change their own password by clicking their name
 | `EDUQUERY_N_CTX` | `8192` | model context size in tokens |
 | `EDUQUERY_ALLOW_REMOTE_DOWNLOAD` | `true` | allow installing the engine and downloading models |
 | `EDUQUERY_HF_MIRROR` | — | Hugging Face mirror for catalog downloads (e.g. `https://hf-mirror.com`) |
-| `EDUQUERY_ENGINE_VARIANT` | empty | llama.cpp build: empty = CPU, `vulkan` = GPU via Vulkan |
+| `EDUQUERY_ENGINE_VARIANT` | empty | default llama.cpp build: empty/`cpu`, `vulkan`, `cuda-12.8`, `cuda-13.5`, `rocm-10.0`, `sycl-fp16` (UI selection is stored in DB) |
 | `EDUQUERY_ENGINE_URL` | — | direct `.tar.gz` link to a llama.cpp release (mirror), skips the GitHub API |
 | `EDUQUERY_LLAMA_SERVER` | — | path to your own `llama-server` |
 | `EDUQUERY_TESSERACT` | `tesseract` | path to the `tesseract` binary for OCR |

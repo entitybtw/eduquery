@@ -19,6 +19,7 @@ pub fn collect(state: &AppState) -> Value {
     let models = installed_models(state);
     let models_dir_bytes = dir_size_gguf(&state.data_dir.join("models"));
     let engine_dir_bytes = dir_size(&state.data_dir.join("engine"));
+    let (engine_variant, variant_from_env) = crate::admin_api::configured_variant(state);
     json!({
         "app_version": env!("CARGO_PKG_VERSION"),
         "os": os_name(),
@@ -31,6 +32,14 @@ pub fn collect(state: &AppState) -> Value {
         "ram_available_mb": ram_available_mb,
         "process_rss_mb": process_rss_mb(),
         "gpus": nvidia_gpus(),
+        "engine": {
+            "installed": state.engine.installed(),
+            "variant": engine_variant,
+            "variant_from_env": variant_from_env,
+            "installed_variant": state.engine.installed_variant(),
+            "devices": state.engine.devices(),
+            "loaded": state.engine.loaded_models(),
+        },
         "models": models,
         "models_total_bytes": models_dir_bytes,
         "engine_total_bytes": engine_dir_bytes,

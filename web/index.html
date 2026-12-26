@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Электронный Завуч</title>
-<meta name="app-version" content="0.8.0">
+<meta name="app-version" content="0.9.0">
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/assets/style.css">
 </head>
@@ -399,6 +399,15 @@
             <div class="fg"><label>Название запуска (необязательно)</label>
               <input id="bmTitle" placeholder="Оставьте пустым — подставится автоматически">
             </div>
+            <div class="fg"><label>Ускорение (CPU / GPU)</label>
+              <select id="bmAccel">
+                <option value="">Как в настройках</option>
+                <option value="cpu">CPU: только процессор (gpu_layers=0)</option>
+                <option value="gpu">GPU: авто (gpu_layers=auto, сборка Vulkan/CUDA)</option>
+                <option value="gpu_all">GPU: все слои (gpu_layers=all)</option>
+              </select>
+              <div class="hint">Позволяет сравнивать одни и те же модели на CPU и GPU: настройка сохраняется в параметрах запуска и отчёте. GPU работает, если установлена сборка llama.cpp с Vulkan/CUDA и контейнеру доступна видеокарта.</div>
+            </div>
             <div class="fg"><label>Прогонов на модель (1–5)</label>
               <input id="bmRepeats" type="number" min="1" max="5" value="1">
               <div class="hint">При 2–5 первый прогон — прогрев, в метрики идёт медиана прогретых; длительность и скорость сглаживаются.</div>
@@ -614,6 +623,53 @@
         </div>
         <div class="hint">Документ можно прикрепить целиком: DOCX, ODT, RTF, HTML или текстовый файл (TXT, MD, CSV, JSON, XML) до 25 МБ. Старый формат .doc и PDF не поддерживаются — пересохраните документ в DOCX, RTF или TXT. При сохранении без обезличивания текст остаётся как есть.</div>
         <div id="ceMsg" class="output"></div>
+      </div>
+      <div class="panel adv-only" data-perm="models">
+        <h3>llama.cpp: CPU и GPU</h3>
+        <p class="muted">Выберите, что будет использовать llama-server: только процессор, слои модели на GPU (нужна сборка движка с Vulkan/CUDA — переключается во вкладке «Модели») и какие устройства задействовать. Параметры сохраняются вместе с остальными и применяются при следующем запросе: llama-server перезапустится с новыми аргументами.</p>
+        <div class="grid2">
+          <div>
+            <div class="fg"><label>Слои модели на GPU (gpu_layers / -ngl)</label>
+              <input id="pGpuLayers" list="pGpuLayersList" placeholder="auto" autocomplete="off">
+              <datalist id="pGpuLayersList">
+                <option value="auto">авто (llama.cpp сам распределит)</option>
+                <option value="all">all — все слои на GPU</option>
+                <option value="0">0 — только CPU</option>
+                <option value="10"></option><option value="20"></option><option value="30"></option><option value="40"></option><option value="99"></option>
+              </datalist>
+              <div class="hint"><code>auto</code> — авто, <code>all</code> — все слои, <code>0</code> — только CPU, или число слоёв.</div>
+            </div>
+            <div class="fg"><label>Устройство(а) GPU (--device)</label>
+              <input id="pGpuDevice" list="pGpuDeviceList" placeholder="авто (все доступные)" autocomplete="off">
+              <datalist id="pGpuDeviceList">
+                <option value="none">none — не использовать GPU</option>
+              </datalist>
+              <div class="hint">Пусто — авто; <code>none</code> — без GPU; можно перечислить через запятую, например <code>Vulkan0</code> или <code>Vulkan0,Vulkan1</code>. Доступные устройства показаны в разделе «Модели → Движок llama.cpp».</div>
+            </div>
+            <div class="fg"><label>Режим разделения между GPU (--split-mode)</label>
+              <select id="pGpuSplit">
+                <option value="">По умолчанию (layer)</option>
+                <option value="none">none — один GPU</option>
+                <option value="layer">layer — слоями</option>
+                <option value="row">row — строками</option>
+                <option value="tensor">tensor — тензорами</option>
+              </select>
+            </div>
+          </div>
+          <div>
+            <div class="fg"><label>Основной GPU (--main-gpu, 0 — авто)</label>
+              <input id="pGpuMain" type="number" min="0" max="31" step="1" value="0">
+            </div>
+            <div class="fg"><label>Пропорции GPU (--tensor-split)</label>
+              <input id="pGpuTensor" placeholder="например 3,1 (пусто — авто)" autocomplete="off">
+              <div class="hint">Для нескольких GPU: доли модели на каждом устройстве через запятую.</div>
+            </div>
+            <div class="fg"><label>Сборка движка и доступные устройства</label>
+              <div id="gpuEngineInfo" class="small muted">Загрузка…</div>
+            </div>
+          </div>
+        </div>
+        <button class="b b-p" onclick="saveParams()">Сохранить параметры llama.cpp</button>
       </div>
       <div class="grid2 adv-only" data-perm="models">
         <div class="panel">

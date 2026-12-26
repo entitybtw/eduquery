@@ -28,6 +28,24 @@ pub struct GenParams {
     pub max_tokens: i32,
     pub n_ctx: u32,
     pub n_threads: i32,
+    /// Сколько слоёв модели отдать на GPU: `auto` (по умолчанию), `all`, `0`
+    /// (только CPU) или число слоёв. Передаётся в llama-server через `-ngl`.
+    #[serde(default = "default_gpu_layers")]
+    pub gpu_layers: String,
+    /// Устройство(а) llama.cpp: пусто — авто, `none` — без offload, либо
+    /// имена устройств через запятую (например `Vulkan0,CUDA0`).
+    #[serde(default)]
+    pub gpu_device: String,
+    /// Режим разделения между GPU (`--split-mode`): пусто, `none`, `layer`,
+    /// `row` или `tensor`.
+    #[serde(default)]
+    pub gpu_split_mode: String,
+    /// Основной GPU (`--main-gpu`), используется при нескольких GPU.
+    #[serde(default)]
+    pub gpu_main: i32,
+    /// Пропорции tensor-split через запятую, например `3,1` (пусто — авто).
+    #[serde(default)]
+    pub gpu_tensor_split: String,
     pub seed: u64,
     /// Системная инструкция: роль, правила и формат ответа.
     pub system_prompt: String,
@@ -52,12 +70,146 @@ impl Default for GenParams {
             max_tokens: 1024,
             n_ctx: 8192,
             n_threads: 0,
+            gpu_layers: default_gpu_layers(),
+            gpu_device: String::new(),
+            gpu_split_mode: String::new(),
+            gpu_main: 0,
+            gpu_tensor_split: String::new(),
             seed: 0,
             system_prompt: String::new(),
             example_input: String::new(),
             example_answer: String::new(),
         }
     }
+}
+
+fn default_gpu_layers() -> String {
+    "auto".into()
+}
+
+/// Нормализованные параметры запуска llama-server, влияющие на выбор
+/// устройства и распределение слоёв.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LaunchOptions {
+    gpu_layers: String,
+    gpu_device: String,
+    gpu_split_mode: String,
+    gpu_main: i32,
+    gpu_tensor_split: String,
+}
+
+impl LaunchOptions {
+    fn from_params(p: &GenParams) -> std::result::Result<Self, String> {
+        let mut layers = p.gpu_layers.trim().to_ascii_lowercase();
+        if layers.is_empty() {
+            layers = "auto".into();
+        }
+        if !(layers == "auto"
+            || layers == "all"
+            || layers.parse::<u32>().map(|n| n <= 9999).unwrap_or(false))
+        {
+            return Err("слои GPU: ожидается auto, all, 0 или целое число 0–9999".into());
+        }
+        let device = p.gpu_device.trim().to_string();
+        if device.len() > 200
+            || device.starts_with('-')
+            || !device
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ',' | ':'))
+        {
+            return Err("устройство GPU: укажите none, Vulkan0, CUDA0 или список через запятую".into());
+        }
+        let split = p.gpu_split_mode.trim().to_ascii_lowercase();
+        if !matches!(split.as_str(), "" | "none" | "layer" | "row" | "tensor") {
+            return Err("split-mode: допустимо none, layer, row или tensor".into());
+        }
+        if !(0..=31).contains(&p.gpu_main) {
+            return Err("основной GPU: допустимо число 0–31".into());
+        }
+        let tensor = p.gpu_tensor_split.trim().to_string();
+        if !tensor.is_empty() {
+            let parts: Vec<&str> = tensor.split(',').collect();
+            if parts.len() > 8
+                || parts.iter().any(|v| {
+                    v.trim()
+                        .parse::<f64>()
+                        .map(|n| !(n.is_finite() && n >= 0.0))
+                        .unwrap_or(true)
+                })
+            {
+                return Err("tensor-split: укажите пропорции через запятую, например 3,1".into());
+            }
+        }
+        Ok(Self {
+            gpu_layers: layers,
+            gpu_device: device,
+            gpu_split_mode: split,
+            gpu_main: p.gpu_main,
+            gpu_tensor_split: tensor,
+        })
+    }
+
+    /// Аргументы llama-server для выбранного режима CPU/GPU.
+    fn args(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        // «auto» — значение llama.cpp по умолчанию, не дублируем флаг.
+        if self.gpu_layers != "auto" {
+            out.push("-ngl".into());
+            out.push(self.gpu_layers.clone());
+        }
+        if !self.gpu_device.is_empty() {
+            out.push("--device".into());
+            out.push(self.gpu_device.clone());
+        }
+        if !self.gpu_split_mode.is_empty() {
+            out.push("--split-mode".into());
+            out.push(self.gpu_split_mode.clone());
+        }
+        if self.gpu_main > 0 {
+            out.push("--main-gpu".into());
+            out.push(self.gpu_main.to_string());
+        }
+        if !self.gpu_tensor_split.is_empty() {
+            out.push("--tensor-split".into());
+            out.push(self.gpu_tensor_split.clone());
+        }
+        out
+    }
+}
+
+impl GenParams {
+    /// Проверить и нормализовать параметры запуска llama.cpp.
+    pub fn normalize_launch(&mut self) -> std::result::Result<(), String> {
+        let opts = LaunchOptions::from_params(self)?;
+        self.gpu_layers = opts.gpu_layers;
+        self.gpu_device = opts.gpu_device;
+        self.gpu_split_mode = opts.gpu_split_mode;
+        self.gpu_main = opts.gpu_main;
+        self.gpu_tensor_split = opts.gpu_tensor_split;
+        Ok(())
+    }
+}
+
+/// Проверить и нормализовать имя сборки движка: `cpu`, `vulkan`, `cuda-12.8`,
+/// `rocm-10.0`, `sycl-fp16` и т. п. Пустое значение — CPU.
+pub fn normalize_engine_variant(raw: &str) -> String {
+    let v = raw.trim().to_ascii_lowercase();
+    if v.is_empty() || v == "cpu" || v == "default" || v == "none" {
+        return "cpu".into();
+    }
+    if v.len() <= 40
+        && v.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        v
+    } else {
+        "cpu".into()
+    }
+}
+
+/// Вариант движка из окружения (если настройка в БД не задана).
+pub fn env_engine_variant() -> String {
+    normalize_engine_variant(&std::env::var("EDUQUERY_ENGINE_VARIANT").unwrap_or_default())
 }
 
 /// Сообщение чата.
@@ -102,6 +254,7 @@ struct Running {
     mmproj: Option<PathBuf>,
     n_ctx: u32,
     n_threads: i32,
+    launch: LaunchOptions,
     port: u16,
 }
 
@@ -183,16 +336,82 @@ impl Engine {
         serde_json::json!({
             "installed": self.installed(),
             "version": version.trim(),
+            "installed_variant": self.installed_variant(),
             "can_download": self.allow_download,
             "install": st,
         })
     }
 
+    /// Вариант установленной сборки llama.cpp (`cpu`, `vulkan`, ...).
+    /// Для своего бинарника через EDUQUERY_LLAMA_SERVER — `custom`.
+    pub fn installed_variant(&self) -> String {
+        if std::env::var("EDUQUERY_LLAMA_SERVER")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+        {
+            return "custom".into();
+        }
+        let v = std::fs::read_to_string(self.engine_dir().join(".variant"))
+            .unwrap_or_default();
+        if v.trim().is_empty() {
+            env_engine_variant()
+        } else {
+            normalize_engine_variant(v.trim())
+        }
+    }
+
+    /// Устройства, которые видит установленный llama-server (для UI).
+    pub fn devices(&self) -> Vec<serde_json::Value> {
+        if !self.installed() {
+            return Vec::new();
+        }
+        let bin = self.server_bin();
+        let mut cmd = std::process::Command::new(&bin);
+        cmd.arg("--list-devices");
+        if let Some(dir) = bin.parent() {
+            cmd.env("LD_LIBRARY_PATH", dir);
+            cmd.current_dir(dir);
+        }
+        let output = match cmd.output() {
+            Ok(o) => o,
+            Err(_) => return Vec::new(),
+        };
+        let text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let mut out = Vec::new();
+        let mut in_list = false;
+        for line in text.lines() {
+            let t = line.trim();
+            if t.starts_with("Available devices") || t.starts_with("Devices:") {
+                in_list = true;
+                continue;
+            }
+            if !in_list || t.is_empty() || t == "(none)" {
+                continue;
+            }
+            // Строки вида `  Vulkan0: NVIDIA GeForce RTX 3060 (12534 MiB, 11041 MiB free)`
+            if let Some((id, rest)) = t.split_once(':') {
+                let id = id.trim();
+                if !id.is_empty() {
+                    out.push(serde_json::json!({"id": id, "name": rest.trim()}));
+                }
+            }
+        }
+        out
+    }
+
     /// Запустить установку в фоне. Err — почему не запустили.
-    pub fn start_install(self: &Arc<Self>) -> std::result::Result<(), String> {
+    pub fn start_install(self: &Arc<Self>, variant: &str, force: bool) -> std::result::Result<(), String> {
         if !self.allow_download {
             return Err("загрузка из сети отключена (EDUQUERY_ALLOW_REMOTE_DOWNLOAD=false)".into());
         }
+        if self.installed() && !force {
+            return Err("движок уже установлен; укажите force=true для переустановки".into());
+        }
+        let variant = normalize_engine_variant(variant);
         {
             let mut st = self.install.lock().unwrap();
             if st.status == "running" {
@@ -206,7 +425,7 @@ impl Engine {
         }
         let this = self.clone();
         tokio::spawn(async move {
-            match this.install_inner().await {
+            match this.install_inner(&variant).await {
                 Ok(()) => {
                     let mut st = this.install.lock().unwrap();
                     st.status = "done".into();
@@ -227,16 +446,14 @@ impl Engine {
         self.install.lock().unwrap().stage = stage.to_string();
     }
 
-    async fn find_asset(&self) -> Result<(String, String)> {
+    async fn find_asset(&self, variant: &str) -> Result<(String, String)> {
         let arch = match std::env::consts::ARCH {
             "x86_64" => "x64",
             "aarch64" => "arm64",
             other => bail!("архитектура {other} не поддерживается автозагрузкой движка"),
         };
-        // EDUQUERY_ENGINE_VARIANT: пусто (CPU), "vulkan", ...
-        let variant = std::env::var("EDUQUERY_ENGINE_VARIANT").unwrap_or_default();
-        let variant = variant.trim();
-        let suffix = if variant.is_empty() {
+        let variant = normalize_engine_variant(variant);
+        let suffix = if variant == "cpu" {
             format!("bin-ubuntu-{arch}.tar.gz")
         } else {
             format!("bin-ubuntu-{variant}-{arch}.tar.gz")
@@ -298,7 +515,7 @@ impl Engine {
         }
 
         // Запасной вариант: известная рабочая версия по прямой ссылке (без API).
-        if variant.is_empty() {
+        if variant == "cpu" {
             let name = format!("llama-{PINNED_TAG}-{suffix}");
             tracing::warn!("GitHub API недоступен ({last_err:#}), беру фиксированную версию {PINNED_TAG}");
             let url = format!(
@@ -392,18 +609,21 @@ impl Engine {
         }
     }
 
-    async fn install_inner(&self) -> Result<()> {
+    async fn install_inner(&self, variant: &str) -> Result<()> {
         let dir = self.engine_dir();
         tokio::fs::create_dir_all(&dir).await?;
-        let (url, name) = self.find_asset().await?;
-        tracing::info!("скачиваю движок llama.cpp: {name}");
+        let (url, name) = self.find_asset(variant).await?;
+        tracing::info!("скачиваю движок llama.cpp ({variant}): {name}");
         self.set_stage("Скачивание llama.cpp");
         let part = dir.join("download.part");
         let _ = tokio::fs::remove_file(&part).await;
         self.download_resumable(&url, &part).await?;
 
         self.set_stage("Распаковка");
-        let unpack_dir = dir.clone();
+        let staging = dir.join(".staging");
+        let _ = tokio::fs::remove_dir_all(&staging).await;
+        tokio::fs::create_dir_all(&staging).await?;
+        let staging_unpack = staging.clone();
         let archive = part.clone();
         tokio::task::spawn_blocking(move || -> Result<()> {
             let file = std::fs::File::open(&archive)?;
@@ -415,18 +635,45 @@ impl Engine {
                 if rel.as_os_str().is_empty() {
                     continue;
                 }
-                entry.unpack(unpack_dir.join(rel))?;
+                entry.unpack(staging_unpack.join(rel))?;
             }
             Ok(())
         })
         .await??;
-        let _ = tokio::fs::remove_file(&part).await;
 
-        if !dir.join("llama-server").exists() {
+        if !staging.join("llama-server").exists() {
+            let _ = tokio::fs::remove_dir_all(&staging).await;
             bail!("в архиве llama.cpp не оказалось llama-server");
         }
+        // Останавливаем текущий llama-server, чтобы можно было заменить файлы.
+        {
+            let mut slot = self.server.lock().await;
+            *slot = None;
+            *self.loaded.lock().unwrap() = None;
+        }
+        let mut entries = tokio::fs::read_dir(&dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let path = entry.path();
+            if path == staging || path == part {
+                continue;
+            }
+            if entry.file_type().await?.is_dir() {
+                let _ = tokio::fs::remove_dir_all(&path).await;
+            } else {
+                let _ = tokio::fs::remove_file(&path).await;
+            }
+        }
+        let mut next = tokio::fs::read_dir(&staging).await?;
+        while let Some(entry) = next.next_entry().await? {
+            let from = entry.path();
+            let to = dir.join(entry.file_name());
+            tokio::fs::rename(&from, &to).await?;
+        }
+        let _ = tokio::fs::remove_dir_all(&staging).await;
+        let _ = tokio::fs::remove_file(&part).await;
         tokio::fs::write(self.marker(), &name).await?;
-        tracing::info!("движок llama.cpp установлен в {}", dir.display());
+        tokio::fs::write(dir.join(".variant"), variant).await?;
+        tracing::info!("движок llama.cpp ({variant}) установлен в {}", dir.display());
         Ok(())
     }
 
@@ -480,13 +727,15 @@ impl Engine {
         model: &Path,
         n_ctx: u32,
         n_threads: i32,
+        launch: &LaunchOptions,
     ) -> Result<u16> {
         let mmproj = Self::mmproj_for(model);
         if let Some(r) = slot.as_mut() {
             let same = r.model == model
                 && r.mmproj == mmproj
                 && r.n_ctx == n_ctx
-                && r.n_threads == n_threads;
+                && r.n_threads == n_threads
+                && r.launch == *launch;
             if same && matches!(r.child.try_wait(), Ok(None)) {
                 return Ok(r.port);
             }
@@ -502,13 +751,19 @@ impl Engine {
             let l = std::net::TcpListener::bind("127.0.0.1:0")?;
             l.local_addr()?.port()
         };
-        tracing::info!(model = %model.display(), "запускаю llama-server на порту {port}");
+        tracing::info!(
+            model = %model.display(),
+            "запускаю llama-server на порту {port}: {} {:?}",
+            bin.display(),
+            launch.args()
+        );
 
         let mut cmd = Command::new(&bin);
         cmd.arg("-m").arg(model)
             .args(["--host", "127.0.0.1", "--port", &port.to_string()])
             .args(["-c", &n_ctx.to_string()])
             .args(["-t", &n_threads.to_string()])
+            .args(launch.args())
             .args(["--parallel", "1"])
             .arg("--no-webui")
             .kill_on_drop(true)
@@ -550,6 +805,7 @@ impl Engine {
             mmproj,
             n_ctx,
             n_threads,
+            launch: launch.clone(),
             port,
         });
         Ok(port)
@@ -569,9 +825,13 @@ impl Engine {
             self.default_params.n_threads.max(1)
         };
 
+        let launch = LaunchOptions::from_params(params).map_err(|e| anyhow!(e))?;
+
         // Один процесс — одна генерация за раз.
         let mut slot = self.server.lock().await;
-        let port = self.ensure_running(&mut slot, model_path, n_ctx, n_threads).await?;
+        let port = self
+            .ensure_running(&mut slot, model_path, n_ctx, n_threads, &launch)
+            .await?;
 
         let has_images = messages.iter().any(|m| !m.images.is_empty());
         if has_images && slot.as_ref().and_then(|r| r.mmproj.as_ref()).is_none() {
@@ -754,4 +1014,70 @@ fn normalize_line(s: &str) -> String {
         prev = Some(lower);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_gen_params_json_gets_cpu_defaults() {
+        let raw = r#"{"temperature":0.7,"top_p":0.9,"top_k":40,"repeat_penalty":1.1,"dry_multiplier":0.8,"max_tokens":1024,"n_ctx":8192,"n_threads":0,"seed":0,"system_prompt":"","example_input":"","example_answer":""}"#;
+        let p: GenParams = serde_json::from_str(raw).unwrap();
+        assert_eq!(p.gpu_layers, "auto");
+        assert_eq!(p.gpu_device, "");
+        assert_eq!(p.gpu_split_mode, "");
+        assert_eq!(p.gpu_main, 0);
+        let opts = LaunchOptions::from_params(&p).unwrap();
+        assert!(opts.args().is_empty());
+    }
+
+    #[test]
+    fn launch_args_for_cpu_and_gpu() {
+        let mut p = GenParams::default();
+        p.gpu_layers = "0".into();
+        p.gpu_device = "none".into();
+        p.normalize_launch().unwrap();
+        let opts = LaunchOptions::from_params(&p).unwrap();
+        assert_eq!(opts.args(), vec!["-ngl", "0", "--device", "none"]);
+
+        p.gpu_layers = "all".into();
+        p.gpu_device = "Vulkan0,CUDA0".into();
+        p.gpu_split_mode = "row".into();
+        p.gpu_main = 1;
+        p.gpu_tensor_split = "3,1".into();
+        let opts = LaunchOptions::from_params(&p).unwrap();
+        assert_eq!(
+            opts.args(),
+            vec![
+                "-ngl", "all", "--device", "Vulkan0,CUDA0", "--split-mode", "row",
+                "--main-gpu", "1", "--tensor-split", "3,1"
+            ]
+        );
+    }
+
+    #[test]
+    fn launch_validation_rejects_bad_values() {
+        let mut p = GenParams::default();
+        p.gpu_layers = "99.5".into();
+        assert!(p.normalize_launch().is_err());
+        p.gpu_layers = "auto".into();
+        p.gpu_device = "--evil".into();
+        assert!(p.normalize_launch().is_err());
+        p.gpu_device = String::new();
+        p.gpu_split_mode = "wat".into();
+        assert!(p.normalize_launch().is_err());
+        p.gpu_split_mode = String::new();
+        p.gpu_tensor_split = "3,x".into();
+        assert!(p.normalize_launch().is_err());
+    }
+
+    #[test]
+    fn engine_variant_normalization() {
+        assert_eq!(normalize_engine_variant(""), "cpu");
+        assert_eq!(normalize_engine_variant("CPU"), "cpu");
+        assert_eq!(normalize_engine_variant("Vulkan"), "vulkan");
+        assert_eq!(normalize_engine_variant("cuda-12.8"), "cuda-12.8");
+        assert_eq!(normalize_engine_variant("bad;rm"), "cpu");
+    }
 }

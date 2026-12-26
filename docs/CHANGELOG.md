@@ -1,5 +1,34 @@
 # История изменений
 
+## 0.9.0
+
+### Настройка llama.cpp под CPU и GPU, сравнение моделей на CPU/GPU
+
+- Новые параметры генерации `GenParams`: `gpu_layers` (`auto` / `all` / `0` / число слоёв →
+  `-ngl`), `gpu_device` (`--device`: пусто — авто, `none` — без GPU, список устройств),
+  `gpu_split_mode` (`--split-mode`), `gpu_main` (`--main-gpu`), `gpu_tensor_split`
+  (`--tensor-split`). Старое сохранённое JSON без этих полей читается со значениями по умолчанию;
+  значения валидируются, при смене параметров следующий запрос перезапускает `llama-server` с
+  новыми аргументами.
+- В «Настройках» появилась панель «llama.cpp: CPU и GPU» (слои, устройства, split, main GPU,
+  tensor-split), а в «Модели → Движок llama.cpp» — выбор сборки движка (CPU, Vulkan, CUDA 12.8,
+  CUDA 13.5, ROCm 10.0, SYCL FP16), переустановка выбранной сборки и список доступных устройств.
+- Установка движка (`POST /api/v1/engine/install`) принимает `{"variant":"…","force":true}`,
+  распаковывает архив в staging-каталог и атомарно заменяет файлы; выбор сборки хранится в
+  настройке `engine_variant` (`POST /api/v1/engine/variant`), имеет приоритет над
+  `EDUQUERY_ENGINE_VARIANT`. В `data/engine/.variant` записывается установленная сборка.
+- `GET /api/v1/engine/status` дополнен `variant`, `variant_from_env`, `installed_variant`,
+  `variants`, `devices` (`llama-server --list-devices`); `GET /api/v1/system/info` — блоком
+  `engine`; отчёт бенчмарка — параметрами `llama.cpp` и сборкой/устройствами движка.
+- Бенчмарки: в форме запуска появился выбор ускорения — «Как в настройках», «CPU: только
+  процессор» (`gpu_layers=0, gpu_device=none`), «GPU: авто» и «GPU: все слои»; переопределения
+  сохраняются в `params_json` и отображаются в метаданных запуска, поэтому модели можно
+  сравнивать на CPU и GPU, а режим сохраняется в истории и отчётах.
+- В Docker-образ добавлены `libvulkan1`, `libx11-6`, `libxext6`, `libxcb1` для Vulkan-сборки
+  llama.cpp; в `docker-compose.yml` отмечено подключение GPU (`gpus: all` + NVIDIA Container
+  Toolkit). Версия `0.9.0`.
+
+
 ## 0.8.0
 
 ### Автоматизация замеров в бенчмарках и сведения об оборудовании

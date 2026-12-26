@@ -38,12 +38,16 @@ services:
       EDUQUERY_HF_MIRROR: ${EDUQUERY_HF_MIRROR:-}
       # Вход без пароля (только для локальной отладки).
       EDUQUERY_ALLOW_ANONYMOUS: ${EDUQUERY_ALLOW_ANONYMOUS:-false}
-      # Вариант движка llama.cpp: пусто = CPU, vulkan = GPU через Vulkan.
+      # Сборка движка по умолчанию (пусто = CPU, vulkan = GPU через Vulkan,
+      # cuda-12.8/cuda-13.5, rocm-10.0, sycl-fp16). В интерфейсе сборку и
+      # режим CPU/GPU (слои, устройства, split) можно менять без пересборки.
       EDUQUERY_ENGINE_VARIANT: ${EDUQUERY_ENGINE_VARIANT:-}
       # OCR: путь к tesseract и языки распознавания (в образе установлены rus и eng).
       EDUQUERY_TESSERACT: ${EDUQUERY_TESSERACT:-tesseract}
       EDUQUERY_TESSERACT_LANG: ${EDUQUERY_TESSERACT_LANG:-rus+eng}
       RUST_LOG: ${RUST_LOG:-eduquery=info,warn}
+    # Для GPU раскомментируйте и установите NVIDIA Container Toolkit:
+    # gpus: all
     volumes:
       - ./data:/data
     # Модели требуют памяти — снимаем лимит, если хост ограничен.

@@ -209,6 +209,12 @@ pub async fn start_benchmark(
 
     // Параметры: сохранённые настройки + переопределения из запроса.
     let mut params = merged_params(&state, req.params.as_ref());
+    if let Err(e) = params.normalize_launch() {
+        return bench_err(
+            format!("некорректные параметры llama.cpp: {e}"),
+            StatusCode::BAD_REQUEST,
+        );
+    }
     if mode == "characteristic" {
         params.temperature = params.temperature.min(0.4);
         params.top_p = params.top_p.min(0.9);
@@ -1601,6 +1607,24 @@ fn render_report_markdown(
             params["n_ctx"], params["n_threads"], params["temperature"], params["top_p"],
             params["max_tokens"]
         );
+        let layers = params["gpu_layers"].as_str().unwrap_or("auto");
+        let device = params["gpu_device"].as_str().unwrap_or("");
+        let split = params["gpu_split_mode"].as_str().unwrap_or("");
+        let tensor = params["gpu_tensor_split"].as_str().unwrap_or("");
+        let mut accel = format!("gpu_layers={layers}");
+        if !device.is_empty() {
+            accel.push_str(&format!(", gpu_device={device}"));
+        }
+        if !split.is_empty() {
+            accel.push_str(&format!(", split_mode={split}"));
+        }
+        if let Some(mg) = params["gpu_main"].as_i64().filter(|v| *v > 0) {
+            accel.push_str(&format!(", main_gpu={mg}"));
+        }
+        if !tensor.is_empty() {
+            accel.push_str(&format!(", tensor_split={tensor}"));
+        }
+        let _ = writeln!(out, "- llama.cpp: {accel}");
     }
 
     let _ = writeln!(out);
@@ -1661,6 +1685,31 @@ fn render_report_markdown(
         fmt_md_num(&json!(system["engine_total_bytes"].as_u64().unwrap_or(0) as f64 / 1048576.0), 1),
         fmt_md_num(&system["process_rss_mb"], 1)
     );
+    if let Some(engine) = system.get("engine") {
+        let installed_var = engine["installed_variant"].as_str().unwrap_or("?");
+        let variant = engine["variant"].as_str().unwrap_or("?");
+        let devices: Vec<String> = engine["devices"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|d| {
+                format!(
+                    "{}: {}",
+                    d["id"].as_str().unwrap_or("?"),
+                    d["name"].as_str().unwrap_or("")
+                )
+            })
+            .collect();
+        let _ = writeln!(
+            out,
+            "- Движок llama.cpp: сборка «{installed_var}» (настройка «{variant}»); устройства llama.cpp: {}",
+            if devices.is_empty() {
+                "не обнаружены (CPU или нет доступа к GPU)".to_string()
+            } else {
+                devices.join("; ")
+            }
+        );
+    }
 
     let models = system["models"].as_array().cloned().unwrap_or_default();
     if !models.is_empty() {

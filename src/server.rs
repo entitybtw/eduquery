@@ -84,6 +84,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         // ── движок llama.cpp ──
         .route("/api/v1/engine/status", get(admin_api::engine_status))
         .route("/api/v1/engine/install", post(admin_api::engine_install))
+        .route("/api/v1/engine/variant", post(admin_api::engine_set_variant))
         // ── обзор ──
         .route("/api/v1/overview", get(overview))
         .route("/api/v1/groups", get(groups))
@@ -231,7 +232,7 @@ fn required_perm(method: &axum::http::Method, path: &str) -> Need {
     let read = method == Method::GET;
     match path {
         "/api/v1/logout" | "/api/v1/me" | "/api/v1/me/password" | "/api/v1/engine/status" => Need::Any,
-        "/api/v1/engine/install" => Need::Perm("models"),
+        "/api/v1/engine/install" | "/api/v1/engine/variant" => Need::Perm("models"),
         "/api/v1/import" | "/api/v1/seed" | "/api/v1/import/template.csv" => Need::Perm("import"),
         p if p.starts_with("/api/v1/records/") => Need::Perm("import"),
         "/api/v1/students" if !read => Need::Perm("import"),
@@ -963,11 +964,13 @@ async fn activate_model(
 // ── параметры генерации ──
 
 async fn get_params(State(state): State<Arc<AppState>>) -> Response {
-    let mut v = match state.db.get_setting("gen_params") {
-        Some(raw) => serde_json::from_str::<Value>(&raw)
-            .unwrap_or_else(|_| serde_json::to_value(state.engine.default_params()).unwrap_or(json!({}))),
-        None => serde_json::to_value(state.engine.default_params()).unwrap_or(json!({})),
+    let mut params = match state.db.get_setting("gen_params") {
+        Some(raw) => serde_json::from_str::<GenParams>(&raw)
+            .unwrap_or_else(|_| state.engine.default_params().clone()),
+        None => state.engine.default_params().clone(),
     };
+    let _ = params.normalize_launch();
+    let mut v = serde_json::to_value(&params).unwrap_or_else(|_| json!({}));
     // Если свой системный промпт не задан — показываем действующий по умолчанию,
     // чтобы его можно было прочитать и отредактировать.
     let empty = v["system_prompt"].as_str().map(|s| s.trim().is_empty()).unwrap_or(true);
@@ -980,8 +983,11 @@ async fn get_params(State(state): State<Arc<AppState>>) -> Response {
 
 async fn save_params(
     State(state): State<Arc<AppState>>,
-    Json(params): Json<GenParams>,
+    Json(mut params): Json<GenParams>,
 ) -> Response {
+    if let Err(e) = params.normalize_launch() {
+        return json_err(&format!("некорректные параметры llama.cpp: {e}"), StatusCode::BAD_REQUEST);
+    }
     let raw = serde_json::to_string(&params).unwrap_or_default();
     match state.db.set_setting("gen_params", &raw) {
         Ok(()) => Json(json!({"status": "ok", "params": params})).into_response(),
@@ -1373,6 +1379,21 @@ pub(crate) fn merged_params(state: &AppState, override_params: Option<&Value>) -
     }
     if let Some(v) = o.get("n_threads").and_then(Value::as_i64) {
         base.n_threads = v as i32;
+    }
+    if let Some(v) = o.get("gpu_layers").and_then(Value::as_str) {
+        base.gpu_layers = v.to_string();
+    }
+    if let Some(v) = o.get("gpu_device").and_then(Value::as_str) {
+        base.gpu_device = v.to_string();
+    }
+    if let Some(v) = o.get("gpu_split_mode").and_then(Value::as_str) {
+        base.gpu_split_mode = v.to_string();
+    }
+    if let Some(v) = o.get("gpu_main").and_then(Value::as_i64) {
+        base.gpu_main = v as i32;
+    }
+    if let Some(v) = o.get("gpu_tensor_split").and_then(Value::as_str) {
+        base.gpu_tensor_split = v.to_string();
     }
     if let Some(v) = o.get("seed").and_then(Value::as_u64) {
         base.seed = v;

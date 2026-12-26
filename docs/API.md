@@ -338,7 +338,9 @@ GET  /api/v1/system/info
 Экспорт требует `export` (включая `benchmarks/report`). `GET /api/v1/system/info` доступен
 любому авторизованному пользователю с правом `view` и возвращает версию приложения, ОС, ядро,
 архитектуру, процессор, ядра/потоки, RAM, RSS процесса, GPU (если доступен `nvidia-smi`),
-установленные модели с квантизацией/размером и объём каталогов моделей и движка. CSV — UTF-8 с BOM, разделитель `;`, десятичная запятая. CSV — UTF-8 с BOM, разделитель `;`, десятичная запятая.
+блок `engine` (`installed`, `variant`, `variant_from_env`, `installed_variant`, `devices` из
+`llama-server --list-devices`, `loaded`), установленные модели с квантизацией/размером и объём
+каталогов моделей и движка. CSV — UTF-8 с BOM, разделитель `;`, десятичная запятая. CSV — UTF-8 с BOM, разделитель `;`, десятичная запятая.
 Шаблон импорта доступен с правом `import`. В экспорт учеников и шаблон импорта входят колонки
 `Класс`, `Группы по предметам`, `Школа` и все пользовательские столбцы; при импорте заголовки пользовательских столбцов
 сопоставляются по названию или ключу.
@@ -366,12 +368,27 @@ POST /api/v1/models/activate          {"id":"qwen2.5-0.5b"}
 DELETE /api/v1/models/{id}
 DELETE /api/v1/models/{id}/partial
 GET  /api/v1/engine/status
-POST /api/v1/engine/install
+POST /api/v1/engine/install      # {"variant":"vulkan","force":true} — необязательные поля
+POST /api/v1/engine/variant      # {"variant":"vulkan"} — сохранить выбор сборки в БД
 ```
 
 `GET /api/v1/models` возвращает `models`, `files` (`[[id, size], …]`), `mmproj` (id моделей, у
 которых на диске есть проектор), `partials` (`[[id, size], …]`), `active` (путь), `loaded`,
 `downloads`.
+
+`GET /api/v1/engine/status` возвращает `installed`, `version` (имя архива), `installed_variant`
+(`cpu`, `vulkan`, `cuda-12.8`, …, `custom` для `EDUQUERY_LLAMA_SERVER`), `variant` (выбранная
+сборка: настройка `engine_variant` в БД или `EDUQUERY_ENGINE_VARIANT`), `variant_from_env`,
+`variants` (список поддерживаемых сборок), `devices` (массив `{id,name}` из
+`llama-server --list-devices`), `can_download`, `install` (`status`, `stage`, `received`,
+`total`, `error`).
+
+`POST /api/v1/engine/install` (право `models`) принимает необязательный JSON
+`{"variant":"vulkan","force":true}`. Если `variant` указан, он сохраняется как `engine_variant`.
+Без `force` при уже установленной той же сборке возвращается `already_installed`; при смене
+сборки или `force=true` движок переустанавливается атомарно (через staging-каталог, старые
+файлы заменяются, запущенный `llama-server` останавливается). Прогресс — в `install` и полосе
+сверху. `POST /api/v1/engine/variant` (право `models`) сохраняет выбранную сборку без установки.
 
 `GET /api/v1/models/catalog` дополнительно отдаёт для записей каталога `vision` (булево),
 `mmproj_size_approx` и `total_size_approx` (модель + проектор).
@@ -428,6 +445,11 @@ POST /api/v1/params
     "max_tokens": 1024,
     "n_ctx": 8192,
     "n_threads": 0,
+    "gpu_layers": "auto",
+    "gpu_device": "",
+    "gpu_split_mode": "",
+    "gpu_main": 0,
+    "gpu_tensor_split": "",
     "seed": 0,
     "system_prompt": "правила",
     "example_input": "пример запроса",
@@ -439,6 +461,14 @@ POST /api/v1/params
 `prompt` и `messages` взаимозаменяемы; `messages` имеет приоритет. `model_id` необязателен —
 берётся активная модель. Параметры из запроса переопределяют сохранённые, но пустые
 `system_prompt` / `example_*` не затирают сохранённые значения.
+
+Параметры llama.cpp (`gpu_layers`, `gpu_device`, `gpu_split_mode`, `gpu_main`,
+`gpu_tensor_split`) сохраняются в `gen_params` и передаются в `llama-server`:
+`gpu_layers` — `auto` (по умолчанию, без флага), `all`/`0`/число → `-ngl`;
+`gpu_device` → `--device` (`none` отключает GPU); `gpu_split_mode` → `--split-mode`;
+`gpu_main` > 0 → `--main-gpu`; `gpu_tensor_split` → `--tensor-split`. Старое сохранённое JSON
+без этих полей читается со значениями по умолчанию. Некорректные значения отклоняются `400`.
+При изменении параметров запуска следующий запрос перезапускает `llama-server`.
 
 Ответ:
 
@@ -557,7 +587,11 @@ GET    /api/v1/benchmarks/report?run_id=N&format=md|json   # право export
 ```
 
 `mode`: `student` (полный разбор), `characteristic` (официальная характеристика), `custom`
-(свой `prompt`). Если `system_prompt` / `example_*` не переданы, берутся сохранённые настройки.
+(свой `prompt`). `params` может переопределять параметры llama.cpp на время запуска: например,
+`{"gpu_layers":"0","gpu_device":"none"}` — принудительный CPU, `{"gpu_layers":"auto","gpu_device":""}`
+или `{"gpu_layers":"all","gpu_device":""}` — GPU (нужна сборка движка с Vulkan/CUDA). Эти
+переопределения сохраняются в `params_json` запуска, попадают в отчёт и в интерфейсе
+показываются в метаданных запуска; так можно сравнивать одни и те же модели на CPU и GPU. Если `system_prompt` / `example_*` не переданы, берутся сохранённые настройки.
 Для `characteristic` используется отдельная системная инструкция `CHARACTERISTIC_SYSTEM_PROMPT`,
 компактный контекст и та же сборка полного документа (шапка, заголовок, подписи, дата), что и в
 `/analyze/characteristic`; `temperature` ограничивается до `0.4`, `top_p` — до `0.9`, а примеры

@@ -7,6 +7,10 @@ llama.cpp, который запускается **на вашем сервер�
 сервисы.
 
 - **Лёгкий образ:** движок llama.cpp и модели **скачиваются автоматически** при первом запуске.
+- **llama.cpp: CPU и GPU настраиваются:** сборка движка (CPU, Vulkan, CUDA, ROCm, SYCL), слои
+  на GPU (`gpu_layers`: `auto` / `all` / `0` / число), устройства (`--device`), режим разделения
+  (`--split-mode`), основной GPU и `--tensor-split`; бенчмарки можно запускать в режиме CPU или
+  GPU и сравнивать модели — режим сохраняется в `params_json` и отчёте (0.9.0).
 - Один контейнер, без внешних сервисов и API-ключей.
 - **Сканирование грамот и документов:** фото с телефона или компьютера; нейросеть сама читает
   фотографию — расположение блоков, заголовки, логотипы, эмблемы, печати, штампы и подписи, —
@@ -96,7 +100,13 @@ docker run -d --name eduquery -p 8080:8080 -v "$PWD/data:/data" \
 
 - `eduquery` — единственный процесс, который вы запускаете. После установки движка из интерфейса
   он запускает `llama-server` дочерним процессом на `127.0.0.1` со случайным портом и
-  перезапускает его при смене модели или размера контекста.
+  перезапускает его при смене модели, размера контекста или параметров CPU/GPU (`gpu_layers`,
+  `gpu_device`, `gpu_split_mode`, `gpu_main`, `gpu_tensor_split`).
+- Сборка llama.cpp выбирается в «Модели → Движок llama.cpp» (CPU, Vulkan, CUDA, ROCm, SYCL).
+  Для GPU в Docker нужны драйвер, Vulkan/CUDA runtime (в образе есть `libvulkan1`) и проброс GPU
+  (`gpus: all` + NVIDIA Container Toolkit для NVIDIA); для локального запуска достаточно
+  драйвера и Vulkan/CUDA. Доступные устройства видны в панели движка, а также в
+  `/api/v1/engine/status` и `/api/v1/system/info` (`engine.devices`).
 - Генерация потоковая. Если слабая модель зациклилась (повторяет строку), ответ обрезается и
   помечается `loop_detected`.
 - Контекст ограничен `n_ctx`; для длинных отчётов сократите входные данные или увеличьте контекст.
@@ -323,7 +333,7 @@ chat template не подойдут.
 | `EDUQUERY_N_CTX` | `8192` | размер контекста модели в токенах |
 | `EDUQUERY_ALLOW_REMOTE_DOWNLOAD` | `true` | разрешить установку движка и скачивание моделей |
 | `EDUQUERY_HF_MIRROR` | — | зеркало Hugging Face для каталога (например, `https://hf-mirror.com`) |
-| `EDUQUERY_ENGINE_VARIANT` | пусто | сборка llama.cpp: пусто — CPU, `vulkan` — GPU через Vulkan |
+| `EDUQUERY_ENGINE_VARIANT` | пусто | сборка llama.cpp по умолчанию: пусто/`cpu` — CPU, `vulkan`, `cuda-12.8`, `cuda-13.5`, `rocm-10.0`, `sycl-fp16` (в интерфейсе выбор сохраняется в БД) |
 | `EDUQUERY_ENGINE_URL` | — | прямая ссылка на `.tar.gz` релиза llama.cpp (зеркало), минуя GitHub API |
 | `EDUQUERY_LLAMA_SERVER` | — | путь к своему `llama-server` вместо скачанного |
 | `EDUQUERY_TESSERACT` | `tesseract` | путь к бинарнику `tesseract` для OCR |
