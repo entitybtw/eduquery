@@ -757,3 +757,200 @@ impl ModelStore {
         Ok(format!("{:x}", h.finalize()))
     }
 }
+
+/// Квантизация основного файла GGUF по метаданным `general.file_type`.
+/// Возвращает `None`, если файл не читается или не является GGUF.
+pub fn gguf_quantization(path: &Path) -> Option<String> {
+    use std::io::BufReader;
+    let file = std::fs::File::open(path).ok()?;
+    let ft = read_gguf_file_type(BufReader::new(file)).ok()?;
+    Some(gguf_file_type_name(ft))
+}
+
+/// Человекочитаемое имя типа файла GGUF (как в llama.cpp).
+pub fn gguf_file_type_name(ft: u32) -> String {
+    let name = match ft {
+        0 => "F32",
+        1 => "F16",
+        2 => "Q4_0",
+        3 => "Q4_1",
+        7 => "Q8_0",
+        8 => "Q5_0",
+        9 => "Q5_1",
+        10 => "Q2_K",
+        11 => "Q3_K_S",
+        12 => "Q3_K_M",
+        13 => "Q3_K_L",
+        14 => "Q4_K_S",
+        15 => "Q4_K_M",
+        16 => "Q5_K_S",
+        17 => "Q5_K_M",
+        18 => "Q6_K",
+        19 => "IQ2_XXS",
+        20 => "IQ2_XS",
+        21 => "Q2_K_S",
+        22 => "IQ3_XS",
+        23 => "IQ3_XXS",
+        24 => "IQ1_S",
+        25 => "IQ4_NL",
+        26 => "IQ3_S",
+        27 => "IQ3_M",
+        28 => "IQ2_S",
+        29 => "IQ2_M",
+        30 => "IQ4_XS",
+        31 => "IQ1_M",
+        32 => "BF16",
+        33 => "Q4_0_4_4",
+        34 => "Q4_0_4_8",
+        35 => "Q4_0_8_8",
+        36 => "TQ1_0",
+        37 => "TQ2_0",
+        38 => "IQ4_NL_4_4",
+        39 => "IQ4_NL_4_8",
+        40 => "IQ4_NL_8_8",
+        41 => "MXFP4_MOE",
+        other => return format!("file_type={other}"),
+    };
+    name.to_string()
+}
+
+fn read_gguf_file_type<R: std::io::Read + std::io::Seek>(mut r: R) -> Result<u32> {
+    let mut magic = [0u8; 4];
+    r.read_exact(&mut magic).context("не удалось прочитать сигнатуру GGUF")?;
+    if &magic != b"GGUF" {
+        bail!("файл не является GGUF");
+    }
+    let _version = read_le_u32(&mut r)?;
+    let _tensor_count = read_le_u64(&mut r)?;
+    let kv_count = read_le_u64(&mut r)?;
+    if kv_count > 1_000_000 {
+        bail!("некорректное число метаданных GGUF");
+    }
+    for _ in 0..kv_count {
+        let key_len = read_le_u64(&mut r)?;
+        if key_len > 1024 * 1024 {
+            bail!("слишком длинный ключ метаданных GGUF");
+        }
+        let mut key_buf = vec![0u8; key_len as usize];
+        r.read_exact(&mut key_buf)?;
+        let key = String::from_utf8_lossy(&key_buf);
+        let value_type = read_le_u32(&mut r)?;
+        if key == "general.file_type" {
+            return match value_type {
+                4 | 5 => read_le_u32(&mut r),
+                10 | 11 => Ok(read_le_u64(&mut r)? as u32),
+                _ => {
+                    skip_gguf_value(&mut r, value_type, 0)?;
+                    bail!("general.file_type имеет неожиданный тип {value_type}");
+                }
+            };
+        }
+        skip_gguf_value(&mut r, value_type, 0)?;
+    }
+    bail!("в метаданных GGUF нет general.file_type")
+}
+
+fn read_le_u32<R: std::io::Read>(r: &mut R) -> Result<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_le_bytes(b))
+}
+
+fn read_le_u64<R: std::io::Read>(r: &mut R) -> Result<u64> {
+    let mut b = [0u8; 8];
+    r.read_exact(&mut b)?;
+    Ok(u64::from_le_bytes(b))
+}
+
+fn skip_gguf_bytes<R: std::io::Seek>(r: &mut R, n: u64) -> Result<()> {
+    use std::io::SeekFrom;
+    let n = i64::try_from(n).map_err(|_| anyhow!("слишком большое значение GGUF"))?;
+    r.seek(SeekFrom::Current(n))?;
+    Ok(())
+}
+
+fn skip_gguf_value<R: std::io::Read + std::io::Seek>(
+    r: &mut R,
+    value_type: u32,
+    depth: u32,
+) -> Result<()> {
+    if depth > 8 {
+        bail!("слишком глубокая вложенность метаданных GGUF");
+    }
+    match value_type {
+        0 | 1 | 7 => skip_gguf_bytes(r, 1),
+        2 | 3 => skip_gguf_bytes(r, 2),
+        4 | 5 | 6 => skip_gguf_bytes(r, 4),
+        8 => {
+            let len = read_le_u64(r)?;
+            skip_gguf_bytes(r, len)
+        }
+        9 => {
+            let elem_type = read_le_u32(r)?;
+            let count = read_le_u64(r)?;
+            let fixed = match elem_type {
+                0 | 1 | 7 => 1u64,
+                2 | 3 => 2,
+                4 | 5 | 6 => 4,
+                10 | 11 | 12 => 8,
+                _ => 0,
+            };
+            if fixed > 0 {
+                let total = count
+                    .checked_mul(fixed)
+                    .ok_or_else(|| anyhow!("переполнение размера массива GGUF"))?;
+                skip_gguf_bytes(r, total)
+            } else {
+                if count > 5_000_000 {
+                    bail!("слишком большой массив метаданных GGUF");
+                }
+                for _ in 0..count {
+                    skip_gguf_value(r, elem_type, depth + 1)?;
+                }
+                Ok(())
+            }
+        }
+        10 | 11 | 12 => skip_gguf_bytes(r, 8),
+        other => bail!("неизвестный тип значения GGUF: {other}"),
+    }
+}
+
+#[cfg(test)]
+mod gguf_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn key(out: &mut Vec<u8>, k: &str, ty: u32) {
+        out.extend_from_slice(&(k.len() as u64).to_le_bytes());
+        out.extend_from_slice(k.as_bytes());
+        out.extend_from_slice(&ty.to_le_bytes());
+    }
+
+    #[test]
+    fn reads_file_type_after_other_metadata() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"GGUF");
+        data.extend_from_slice(&3u32.to_le_bytes());
+        data.extend_from_slice(&0u64.to_le_bytes());
+        data.extend_from_slice(&3u64.to_le_bytes());
+
+        key(&mut data, "general.architecture", 8);
+        data.extend_from_slice(&5u64.to_le_bytes());
+        data.extend_from_slice(b"llama");
+
+        key(&mut data, "tokenizer.ggml.scores", 9);
+        data.extend_from_slice(&6u32.to_le_bytes()); // f32
+        data.extend_from_slice(&2u64.to_le_bytes());
+        data.extend_from_slice(&1.0f32.to_le_bytes());
+        data.extend_from_slice(&2.0f32.to_le_bytes());
+
+        key(&mut data, "general.file_type", 4);
+        data.extend_from_slice(&15u32.to_le_bytes());
+
+        let ft = read_gguf_file_type(Cursor::new(data)).unwrap();
+        assert_eq!(ft, 15);
+        assert_eq!(gguf_file_type_name(ft), "Q4_K_M");
+        assert_eq!(gguf_file_type_name(7), "Q8_0");
+        assert_eq!(gguf_file_type_name(999), "file_type=999");
+    }
+}

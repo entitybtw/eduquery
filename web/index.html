@@ -4,7 +4,7 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Электронный Завуч</title>
-<meta name="app-version" content="0.7.2">
+<meta name="app-version" content="0.8.0">
 <link rel="icon" href="data:,">
 <link rel="stylesheet" href="/assets/style.css">
 </head>
@@ -363,6 +363,14 @@
 
       <div class="panel">
         <div class="panel-h">
+          <h3>Оборудование и окружение</h3>
+          <span class="muted">ОС, процессор, память, GPU, модели и их квантизация</span>
+        </div>
+        <div id="bmSystem"><div class="muted">Загрузка сведений…</div></div>
+      </div>
+
+      <div class="panel">
+        <div class="panel-h">
           <h3>Приоритет моделей по оценкам</h3>
           <button class="b" onclick="loadBench()">Обновить</button>
         </div>
@@ -390,6 +398,14 @@
             </div>
             <div class="fg"><label>Название запуска (необязательно)</label>
               <input id="bmTitle" placeholder="Оставьте пустым — подставится автоматически">
+            </div>
+            <div class="fg"><label>Прогонов на модель (1–5)</label>
+              <input id="bmRepeats" type="number" min="1" max="5" value="1">
+              <div class="hint">При 2–5 первый прогон — прогрев, в метрики идёт медиана прогретых; длительность и скорость сглаживаются.</div>
+            </div>
+            <div class="fg"><label>Эталонные факты (необязательно)</label>
+              <textarea id="bmFacts" rows="3" placeholder="Например:&#10;Иван Петров|Петров Иван&#10;1 место|первое место&#10;05.2026|мая 2026"></textarea>
+              <div class="hint">По строке на факт; варианты одного факта — через <code>|</code>. Качество = доля найденных фактов в ответе.</div>
             </div>
           </div>
           <div>
@@ -427,7 +443,11 @@
       <div class="panel" id="bmDetailPanel" style="display:none">
         <div class="panel-h">
           <h3 id="bmDetailTitle">Запуск</h3>
-          <button class="b" onclick="closeBenchDetail()">Закрыть</button>
+          <span style="display:flex;gap:6px;flex-wrap:wrap">
+            <button class="b" data-perm="export" onclick="downloadBenchReport('md')">Отчёт (Markdown)</button>
+            <button class="b" data-perm="export" onclick="downloadBenchReport('json')">JSON</button>
+            <button class="b" onclick="closeBenchDetail()">Закрыть</button>
+          </span>
         </div>
         <div id="bmDetail"></div>
       </div>

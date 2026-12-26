@@ -29,6 +29,7 @@ use crate::llm::{ChatMessage, Engine, GenOutput, GenParams};
 use crate::models::{self, ModelRecord, ModelStore};
 use crate::ocr;
 use crate::students;
+use crate::sysinfo;
 use crate::users::{self, User};
 
 /// Общее состояние приложения.
@@ -79,6 +80,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/export/documents.csv", get(admin_api::export_documents))
         .route("/api/v1/export/ocr-images.zip", get(admin_api::export_ocr_images))
         .route("/api/v1/usage/stats", get(admin_api::usage_stats))
+        .route("/api/v1/system/info", get(sysinfo::system_info))
         // ── движок llama.cpp ──
         .route("/api/v1/engine/status", get(admin_api::engine_status))
         .route("/api/v1/engine/install", post(admin_api::engine_install))
@@ -121,6 +123,7 @@ fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/v1/benchmarks", get(bench::list_benchmarks).post(bench::start_benchmark))
         .route("/api/v1/benchmarks/status", get(bench::bench_status))
         .route("/api/v1/benchmarks/export.csv", get(bench::export_benchmarks))
+        .route("/api/v1/benchmarks/report", get(bench::report_benchmark))
         .route("/api/v1/benchmarks/results/{id}/rating", post(bench::rate_result))
         .route("/api/v1/benchmarks/results/{id}/regenerate", post(bench::regenerate_result))
         .route(
@@ -241,6 +244,7 @@ fn required_perm(method: &axum::http::Method, path: &str) -> Need {
         "/api/v1/ocr/analyze" => Need::Perm("analyze"),
         p if p.starts_with("/api/v1/ocr/") => Need::Perm("import"),
         "/api/v1/usage/stats" => Need::Perm("models"),
+        "/api/v1/system/info" if read => Need::Perm("view"),
         "/api/v1/generate" => Need::Perm("analyze"),
         "/api/v1/models/catalog" | "/api/v1/models/status" | "/api/v1/models" if read => Need::Any,
         "/api/v1/params" if read => Need::Any,
@@ -248,7 +252,7 @@ fn required_perm(method: &axum::http::Method, path: &str) -> Need {
         "/api/v1/characteristic-example" if read => Need::Perm("view"),
         "/api/v1/characteristic-example" => Need::Perm("models"),
         "/api/v1/characteristic-example/document" => Need::Perm("models"),
-        "/api/v1/benchmarks/export.csv" => Need::Perm("export"),
+        "/api/v1/benchmarks/export.csv" | "/api/v1/benchmarks/report" => Need::Perm("export"),
         p if p.starts_with("/api/v1/benchmarks") && read => Need::Any,
         p if p.starts_with("/api/v1/benchmarks") => Need::Perm("models"),
         p if p.starts_with("/api/v1/users") => Need::Perm("users"),

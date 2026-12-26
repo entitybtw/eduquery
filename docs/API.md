@@ -331,9 +331,14 @@ GET  /api/v1/export/analyses.csv
 GET  /api/v1/export/documents.csv?student_id=&q=&group=
 GET  /api/v1/export/ocr-images.zip?student_id=&q=&group=
 GET  /api/v1/benchmarks/export.csv
+GET  /api/v1/benchmarks/report?run_id=N&format=md|json
+GET  /api/v1/system/info
 ```
 
-Экспорт требует `export`. CSV — UTF-8 с BOM, разделитель `;`, десятичная запятая.
+Экспорт требует `export` (включая `benchmarks/report`). `GET /api/v1/system/info` доступен
+любому авторизованному пользователю с правом `view` и возвращает версию приложения, ОС, ядро,
+архитектуру, процессор, ядра/потоки, RAM, RSS процесса, GPU (если доступен `nvidia-smi`),
+установленные модели с квантизацией/размером и объём каталогов моделей и движка. CSV — UTF-8 с BOM, разделитель `;`, десятичная запятая. CSV — UTF-8 с BOM, разделитель `;`, десятичная запятая.
 Шаблон импорта доступен с правом `import`. В экспорт учеников и шаблон импорта входят колонки
 `Класс`, `Группы по предметам`, `Школа` и все пользовательские столбцы; при импорте заголовки пользовательских столбцов
 сопоставляются по названию или ключу.
@@ -530,6 +535,7 @@ POST   /api/v1/benchmarks/results/{id}/rating      {"rating":1..5}   # 0 — с�
 POST   /api/v1/benchmarks/results/{id}/regenerate  # перегенерировать ответ (право models)
 DELETE /api/v1/benchmarks/{id}
 GET    /api/v1/benchmarks/export.csv
+GET    /api/v1/benchmarks/report?run_id=N&format=md|json   # право export
 ```
 
 Запуск (право `models`):
@@ -544,7 +550,9 @@ GET    /api/v1/benchmarks/export.csv
   "system_prompt": "необязательно",
   "example_input": "необязательно",
   "example_answer": "необязательно",
-  "params": {}
+  "params": {},
+  "repeats": 1,
+  "reference_facts": ["Иван Петров|Петров Иван", "1 место|первое место"]
 }
 ```
 
@@ -555,6 +563,12 @@ GET    /api/v1/benchmarks/export.csv
 `/analyze/characteristic`; `temperature` ограничивается до `0.4`, `top_p` — до `0.9`, а примеры
 `example_input`/`example_answer` очищаются и модели не отправляются. Один запуск — до 12
 моделей, только установленные файлы. Второй одновременный запуск — `409`.
+`repeats` (1–5): при значении больше 1 первый вызов — прогрев, метрики (`duration_ms`,
+`tokens_per_sec`, токены) считаются медианой прогретых, `first_duration_ms` хранит первый
+прогон, `runs_count` — число замеров без прогрева. `reference_facts` — массив строк-фактов;
+варианты одного факта разделяются `|`; сравнение без учёта регистра/пунктуации (`ё` → `е`),
+качество `quality_pct = matched_facts / total_facts × 100`. Каждый вызов пишет метрики в
+`usage_metrics` с `source="benchmark"`.
 
 `GET /api/v1/benchmarks` возвращает:
 
@@ -564,7 +578,7 @@ GET    /api/v1/benchmarks/export.csv
   "runs": [
     {"id":1,"created_at":"…","finished_at":"…","status":"done","mode":"student",
      "title":"…","student_id":1,"total":2,"ok":2,"errors":0,
-     "avg_rating":4.5,"avg_tps":18.2,"tokens":640}
+     "avg_rating":4.5,"avg_tps":18.2,"tokens":640,"repeats":1,"avg_quality":null}
   ],
   "usage": [
     {"model_id":"qwen2.5-0.5b","calls":12,"prompt_tokens":5000,
@@ -592,9 +606,17 @@ GET    /api/v1/benchmarks/export.csv
  "created_at":"…","total":2,"done":1,"current":"Llama 3.2 1B"}}
 ```
 
-`GET /api/v1/benchmarks/{id}` добавляет `results`: `id`, `model_id`, `model_name`, `status`,
-`error`, `answer`, `prompt_tokens`, `completion_tokens`, `tokens_per_sec`, `duration_ms`,
-`loop_detected`, `rating`, `created_at`, `regenerations`, `updated_at`.
+`GET /api/v1/benchmarks/{id}` возвращает `run` (включая `repeats` и массив `reference_facts`) и
+`results`: `id`, `model_id`, `model_name`, `status`, `error`, `answer`, `prompt_tokens`,
+`completion_tokens`, `tokens_per_sec`, `duration_ms`, `loop_detected`, `rating`, `created_at`,
+`regenerations`, `updated_at`, `runs_count`, `first_duration_ms`, `peak_ram_mb`, `quality_pct`,
+`matched_facts`, `total_facts`, `quantization`, `model_size_bytes`.
+
+`GET /api/v1/benchmarks/report?run_id=N&format=md|json` (право `export`) отдаёт готовый отчёт
+для замеров: оборудование и окружение, установленные модели, параметры запуска, эталонные факты,
+таблицу результатов и ответы моделей. `format=md` (по умолчанию) возвращает
+`text/markdown` с `Content-Disposition` для скачивания; `format=json` — JSON
+(`generated_at`, `run`, `results`, `system`).
 
 `POST /api/v1/benchmarks/results/{id}/regenerate` запускает повторную генерацию одного ответа в
 фоне (одновременно допустима одна перегенерация; во время неё ответ имеет статус `running`,
@@ -602,7 +624,9 @@ GET    /api/v1/benchmarks/export.csv
 сохранённого запуска; для `characteristic` пустая или общая системная инструкция заменяется на
 `CHARACTERISTIC_SYSTEM_PROMPT`, примеры очищаются, а документ собирается заново по текущим
 данным ученика и шапке организации. После завершения обновляются ответ, метрики, `regenerations`,
-`updated_at`, а вызов пишется в `usage_metrics` с `source="benchmark"`. Оценка обновляет `rating`
+`updated_at`, а вызов пишется в `usage_metrics` с `source="benchmark"`. При перегенерации
+используются сохранённые `repeats` и `reference_facts`, метрики и качество пересчитываются.
+Оценка обновляет `rating`
 и сразу учитывается в `models_priority`.
 
 ## Пользователи, настройки и статистика моделей
@@ -616,6 +640,7 @@ GET           /api/v1/characteristic-example
 POST          /api/v1/characteristic-example/document
 GET/POST      /api/v1/settings/{key}
 GET           /api/v1/usage/stats
+GET           /api/v1/system/info
 POST          /api/v1/seed
 GET           /health
 ```

@@ -20,6 +20,7 @@ mod ocr;
 mod seed;
 mod server;
 mod students;
+mod sysinfo;
 mod users;
 mod labels;
 

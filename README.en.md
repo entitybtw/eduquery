@@ -39,14 +39,16 @@ llama.cpp running **on your own server**. Student data never leaves your machine
   finished document (and can be edited separately).
 - **Benchmarks and model priority:** compare installed models on one student review,
   characteristic or custom prompt; answers side by side, speed, tokens, stars, answer regeneration,
-  an automatic model ranking by ratings with a recommended model, and CSV export.
+  warm-up runs with median metrics, `llama-server` peak RAM, GGUF quantization, quality scoring by
+  reference facts, hardware/environment info, Markdown/JSON measurement reports, an automatic model
+  ranking by ratings with a recommended model, and CSV export.
 - **Statistics** with charts: grades, absences, portfolio, behaviour, meals, class comparison and
   student rankings.
 - Multi-user: accounts in SQLite, per-user permissions and AI request limits.
 - Tables in and out: import CSV/JSON, export the table you are looking at.
 - Password login and fictional demo data included.
 
-Current version: **0.7.2**. Detailed documentation is in Russian in [`docs/README.md`](docs/README.md).
+Current version: **0.8.0**. Detailed documentation is in Russian in [`docs/README.md`](docs/README.md).
 
 ## Quick start
 
@@ -113,7 +115,7 @@ the document text manually.
 | Scan | Camera/gallery upload, recognition by a vision model from the image itself (layout, logos, seals, signatures), OCR as a partial hint/fallback, document type detection, detailed AI verdict and document data, Russian name case/gender understanding, automatic student match and attachment to the student's gallery and portfolio without confirmation, creating a new student from the scan, scan history, document and photo export |
 | Statistics | Charts and counters: grade distribution, grades by subject, absences by reason and month, portfolio by kind and level, praises and remarks, meals, trends, class comparison, top-10 students |
 | AI analysis | Student review, official characteristic, compare two students, class overview, free-form question |
-| Benchmarks | Compare installed models on one task: answers side by side, tokens/s, duration, loop flag, 1–5 stars, answer regeneration, model priority ranking with a recommended model, history and CSV |
+| Benchmarks | Compare installed models on one task: answers side by side, tokens/s, duration, loop flag, warm-up repeats with median metrics, peak RAM, quantization, quality by reference facts, hardware info, Markdown/JSON report, 1–5 stars, answer regeneration, model priority ranking with a recommended model, history and CSV |
 | Columns | Create and edit custom table columns (`text`, `number`, `date`, `select`), templates, position and table visibility |
 | Import | Upload one or several CSV/JSON tables; optionally replace all current data |
 | Export | Download the current students table, all activity records, analysis history, benchmarks, the recognised documents table (CSV) and document photos (ZIP) |
@@ -199,6 +201,12 @@ the document text manually.
 
 ### Model priority
 
+- Benchmarks show a **"Hardware and environment"** panel (version, OS, CPU, memory, GPU,
+  installed models with quantization and size). A run can specify 1–5 repeats (for 2–5 the first
+  run is a warm-up and metrics are the median of warmed runs) and reference facts (one per line,
+  variants separated by `|`) to score answer quality. Each result stores median duration, first
+  run, `llama-server` peak RAM, quantization and model file size. A run has **Markdown** and
+  **JSON** reports (`GET /api/v1/benchmarks/report`).
 - Before a benchmark run, the **"Model priority by ratings"** table shows place, model, average
   star rating, number of ratings, runs, errors, loops, regenerations, speed and priority score. The
   best rated model is marked "recommended".
@@ -381,6 +389,8 @@ POST /api/v1/benchmarks/results/{id}/rating       rate 1–5 (permission: models
 POST /api/v1/benchmarks/results/{id}/regenerate   regenerate an answer (permission: models)
 DELETE /api/v1/benchmarks/{id}
 GET  /api/v1/benchmarks/export.csv   (permission: export)
+GET  /api/v1/benchmarks/report?run_id=N&format=md|json   measurement report (permission: export)
+GET  /api/v1/system/info             version, OS, CPU, RAM, GPU, models and quantization
 GET/POST /api/v1/columns             custom columns; GET for any auth, changes need import
 POST /api/v1/columns/templates       apply a column template (permission: import)
 PUT/DELETE /api/v1/columns/{id}      update/delete a column (permission: import)
@@ -409,7 +419,7 @@ docker build -t <registry>/eduquery:latest .
 
 Requires Rust ≥ 1.80. Layout: `src/llm.rs` — llama-server management, `src/server.rs` — HTTP API
 and permissions, `src/models.rs` — catalog and downloads, `src/bench.rs` — benchmarks and usage
-journal, `src/ocr.rs` — OCR, vision recognition, parsing and document application, `src/anonymize.rs` —
+journal, `src/sysinfo.rs` — hardware and environment info, `src/ocr.rs` — OCR, vision recognition, parsing and document application, `src/anonymize.rs` —
 deterministic anonymisation for the characteristic example, `src/doc_text.rs` — text extraction from
 uploaded documents, `src/characteristic.rs` — header extraction, answer cleanup and document
 assembly, `src/docx.rs` — DOCX generation, `src/columns.rs` — custom columns,

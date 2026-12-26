@@ -1990,22 +1990,58 @@ function renderBenchHistory(runs) {
     $('bmHistory').innerHTML = '<div class="empty">Запусков пока нет.</div>';
     return;
   }
-  $('bmHistory').innerHTML = `<table><thead><tr>
+  $('bmHistory').innerHTML = `<div class="table-wrap"><table><thead><tr>
     <th>Дата</th><th>Запуск</th><th>Режим</th><th class="num">Готово</th><th class="num">Оценка</th>
-    <th class="num">Ток/с</th><th class="num">Токенов</th><th></th>
+    <th class="num">Качество</th><th class="num">Ток/с</th><th class="num">Токенов</th><th></th>
   </tr></thead><tbody>` + runs.map((r) => `<tr>
     <td class="muted" style="white-space:nowrap">${esc(fmtDate(r.created_at))}</td>
-    <td><b>${esc(r.title)}</b>${r.status === 'done' && r.errors ? ` <span class="tag tag-r">ошибок: ${r.errors}</span>` : ''}</td>
+    <td><b>${esc(r.title)}</b>${r.status === 'done' && r.errors ? ` <span class="tag tag-r">ошибок: ${r.errors}</span>` : ''}${r.repeats > 1 ? ` <span class="tag" title="Первый прогон — прогрев, метрики — медиана прогретых">×${r.repeats}</span>` : ''}</td>
     <td>${esc(BM_MODES[r.mode] || r.mode)}</td>
     <td class="num">${r.ok} / ${r.total}</td>
     <td class="num">${r.avg_rating != null ? fmtBm(r.avg_rating, 2) : '—'}</td>
+    <td class="num">${r.avg_quality != null ? fmtBm(r.avg_quality) + ' %' : '—'}</td>
     <td class="num">${r.avg_tps != null ? fmtBm(r.avg_tps) : '—'}</td>
     <td class="num">${r.tokens != null ? r.tokens : '—'}</td>
     <td style="text-align:right;white-space:nowrap">
       <button class="b b-sm" onclick="openBench(${r.id})">Ответы</button>
       ${can('models') ? `<button class="b b-sm b-r" onclick="deleteBench(${r.id})">Удалить</button>` : ''}
     </td>
-  </tr>`).join('') + '</tbody></table>';
+  </tr>`).join('') + '</tbody></table></div>';
+}
+
+function renderBenchSystem(sys) {
+  const box = $('bmSystem');
+  if (!box) return;
+  if (!sys) {
+    box.innerHTML = '<div class="muted">Сведения об окружении недоступны.</div>';
+    return;
+  }
+  const gpus = (sys.gpus || []).length
+    ? sys.gpus.map((g) => `${esc(g.name)}${g.memory_mb ? ' · ' + fmtBm(g.memory_mb, 0) + ' МБ' : ''}${g.driver ? ' · драйвер ' + esc(g.driver) : ''}`).join('<br>')
+    : '<span class="muted">не используется / не обнаружено</span>';
+  const models = (sys.models || []);
+  const rows = [
+    ['Версия приложения', `<b>eduquery ${esc(sys.app_version || '—')}</b>`],
+    ['ОС и ядро', `${esc(sys.os || '—')} · ядро ${esc(sys.kernel || '—')} · ${esc(sys.arch || '—')}`],
+    ['Процессор', `${esc(sys.cpu_model || '—')} · ${sys.cpu_cores != null ? sys.cpu_cores + ' ядер' : 'ядра ?'} / ${sys.cpu_threads != null ? sys.cpu_threads + ' потоков' : 'потоки ?'}`],
+    ['Оперативная память', `${fmtBm(sys.ram_total_mb, 0)} МБ всего · ${fmtBm(sys.ram_available_mb, 0)} МБ свободно`],
+    ['GPU', gpus],
+    ['Объём на диске', `модели ${fmtBytes(sys.models_total_bytes || 0)} · движок ${fmtBytes(sys.engine_total_bytes || 0)} · RSS сервера ${sys.process_rss_mb != null ? fmtBm(sys.process_rss_mb) + ' МБ' : '—'}`],
+  ];
+  const modelsHtml = models.length
+    ? `<div class="table-wrap" style="margin-top:8px"><table><thead><tr>
+        <th>Модель</th><th>Идентификатор</th><th>Квантизация</th><th class="num">Размер</th><th>Проектор</th>
+      </tr></thead><tbody>${models.map((m) => `<tr>
+        <td><b>${esc(m.name || m.id)}</b></td>
+        <td class="mono">${esc(m.id)}</td>
+        <td>${esc(m.quantization || '—')}</td>
+        <td class="num">${fmtBytes(m.size_bytes || 0)}</td>
+        <td>${m.has_mmproj ? '<span class="tag tag-ok">есть</span>' : '—'}</td>
+      </tr>`).join('')}</tbody></table></div>`
+    : '<div class="muted" style="margin-top:8px">Установленных моделей нет.</div>';
+  box.innerHTML = `<div class="table-wrap"><table><tbody>${
+    rows.map(([k, v]) => `<tr><td class="muted" style="width:220px">${k}</td><td>${v}</td></tr>`).join('')
+  }</tbody></table></div>${modelsHtml}`;
 }
 
 function renderBenchPriority(list) {
@@ -2095,9 +2131,10 @@ async function pollBench() {
 
 async function loadBench() {
   try {
-    const [models, data] = await Promise.all([
+    const [models, data, sys] = await Promise.all([
       api('/api/v1/models'),
       api('/api/v1/benchmarks'),
+      api('/api/v1/system/info').catch(() => null),
     ]);
     bm.files = (models.files || []).map(pairOf);
     state.models = models.models || [];
@@ -2110,6 +2147,7 @@ async function loadBench() {
       available.slice(0, Math.min(3, available.length)).forEach((id) => bm.selected.add(id));
     }
     renderBenchModels();
+    renderBenchSystem(sys);
     renderBenchHistory(data.runs || []);
     renderBenchPriority(data.models_priority || []);
     renderBenchUsage(data.usage || []);
@@ -2128,10 +2166,18 @@ async function startBenchmark() {
   const ids = [...bm.selected];
   if (!ids.length) { toast('Выберите хотя бы одну модель', 'err'); return; }
   const mode = $('bmMode').value;
+  const repeatsRaw = parseInt($('bmRepeats').value || '1', 10);
+  if (!Number.isFinite(repeatsRaw) || repeatsRaw < 1 || repeatsRaw > 5) {
+    toast('Прогонов на модель: целое число от 1 до 5', 'err');
+    return;
+  }
+  const facts = $('bmFacts').value.split('\n').map((s) => s.trim()).filter(Boolean);
   const body = {
     mode,
     model_ids: ids,
     title: $('bmTitle').value.trim(),
+    repeats: repeatsRaw,
+    reference_facts: facts,
   };
   if (mode === 'custom') {
     body.prompt = $('bmPrompt').value.trim();
@@ -2146,6 +2192,7 @@ async function startBenchmark() {
     $('bmMsg').className = 'output';
     $('bmMsg').innerHTML = `<span style="color:var(--ok)">Запуск #${r.id} начат.</span>`;
     $('bmTitle').value = '';
+    $('bmFacts').value = '';
     bm.wasRunning = true;
     toast('Сравнение запущено', 'ok');
     await pollBench();
@@ -2155,7 +2202,7 @@ async function startBenchmark() {
   }
 }
 
-function benchResultCard(r, runId) {
+function benchResultCard(r, runId, repeats = 1) {
   const status = r.status === 'ok'
     ? '<span class="tag tag-ok">готово</span>'
     : r.status === 'running'
@@ -2187,7 +2234,12 @@ function benchResultCard(r, runId) {
     <div class="bm-metrics">
       <span title="Скорость генерации">${r.tokens_per_sec ? fmtBm(r.tokens_per_sec) + ' ток/с' : '—'}</span>
       <span title="Токены запроса / ответа">${r.prompt_tokens} / ${r.completion_tokens} ток.</span>
-      <span title="Время генерации">${r.duration_ms ? fmtBm(r.duration_ms / 1000) + ' с' : '—'}</span>
+      <span title="${repeats > 1 ? 'Медиана прогретых прогонов' : 'Время генерации'}">${r.duration_ms ? fmtBm(r.duration_ms / 1000) + ' с' : '—'}${repeats > 1 ? ` <span class="muted">(медиана ${r.runs_count})</span>` : ''}</span>
+      ${repeats > 1 && r.first_duration_ms ? `<span title="Первый прогон — прогрев">прогрев ${fmtBm(r.first_duration_ms / 1000)} с</span>` : ''}
+      ${r.peak_ram_mb > 0 ? `<span title="Пик RSS процесса llama-server">RAM ${fmtBm(r.peak_ram_mb)} МБ</span>` : ''}
+      ${r.quantization ? `<span title="Квантизация модели">${esc(r.quantization)}</span>` : ''}
+      ${r.model_size_bytes > 0 ? `<span title="Размер файла модели">${fmtBytes(r.model_size_bytes)}</span>` : ''}
+      ${r.quality_pct != null ? `<span class="tag tag-ok" title="Найдено эталонных фактов">качество ${fmtBm(r.quality_pct)} % (${r.matched_facts}/${r.total_facts})</span>` : ''}
       ${r.loop_detected ? '<span class="tag tag-w">зацикливание</span>' : ''}
     </div>
     ${answer}
@@ -2201,19 +2253,24 @@ function renderBenchDetail(run, results, scroll = true) {
   const params = (() => {
     try { return JSON.parse(run.params_json || '{}'); } catch { return {}; }
   })();
+  const facts = run.reference_facts || [];
   $('bmDetail').innerHTML = `<div class="bm-meta">
       <span class="tag tag-a">${esc(BM_MODES[run.mode] || run.mode)}</span>
       <span class="muted">${esc(fmtDate(run.created_at))}</span>
       <span class="muted">temp ${esc(params.temperature ?? '—')} · top-p ${esc(params.top_p ?? '—')} · max ${esc(params.max_tokens ?? '—')} ток.</span>
+      ${run.repeats > 1 ? `<span class="muted" title="Первый прогон — прогрев, метрики — медиана прогретых">прогонов: ${run.repeats}</span>` : ''}
       ${run.error ? `<span class="tag tag-r">${esc(run.error)}</span>` : ''}
     </div>
+    ${facts.length ? `<details class="bm-prompt"><summary>Эталонные факты (${facts.length})</summary>
+      <ul>${facts.map((f) => `<li>${esc(f)}</li>`).join('')}</ul>
+    </details>` : ''}
     <details class="bm-prompt"><summary>Показать запрос целиком</summary>
       <pre class="code">${esc(run.prompt)}</pre>
       ${run.system_prompt ? `<div class="muted" style="margin-top:8px">Системный промпт</div><pre class="code">${esc(run.system_prompt)}</pre>` : ''}
       ${run.example_input ? `<div class="muted" style="margin-top:8px">Пример запроса</div><pre class="code">${esc(run.example_input)}</pre>` : ''}
       ${run.example_answer ? `<div class="muted" style="margin-top:8px">Пример ответа</div><pre class="code">${esc(run.example_answer)}</pre>` : ''}
     </details>
-    <div class="bm-grid">${results.map((r) => benchResultCard(r, run.id)).join('')}</div>`;
+    <div class="bm-grid">${results.map((r) => benchResultCard(r, run.id, run.repeats || 1)).join('')}</div>`;
   if (scroll) $('bmDetailPanel').scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
@@ -2277,6 +2334,11 @@ async function rateBench(resultId, rating, runId) {
   } catch (e) {
     toast('Ошибка: ' + e.message, 'err');
   }
+}
+
+function downloadBenchReport(format = 'md') {
+  if (!bm.detailRun) { toast('Сначала откройте запуск', 'err'); return; }
+  download(`/api/v1/benchmarks/report?run_id=${bm.detailRun}&format=${encodeURIComponent(format)}`);
 }
 
 async function deleteBench(id) {

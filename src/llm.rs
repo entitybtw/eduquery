@@ -91,6 +91,8 @@ pub struct GenOutput {
     pub loop_detected: bool,
     /// Время генерации без учёта загрузки модели, миллисекунды.
     pub duration_ms: u64,
+    /// Пиковый объём резидентной памяти процесса llama-server (VmHWM), МБ.
+    pub peak_ram_mb: Option<f64>,
 }
 
 /// Запущенный llama-server.
@@ -665,6 +667,12 @@ impl Engine {
             completion_tokens = chunks;
         }
         let elapsed = started.elapsed().as_secs_f64().max(f64::EPSILON);
+        // VmHWM — пик RSS процесса llama-server за всё время его жизни (включая
+        // загрузку модели). На системах без /proc значение будет None.
+        let peak_ram_mb = slot
+            .as_ref()
+            .and_then(|r| r.child.id())
+            .and_then(read_process_peak_ram_mb);
         Ok(GenOutput {
             text: out.trim().to_string(),
             prompt_tokens,
@@ -672,8 +680,17 @@ impl Engine {
             tokens_per_sec: completion_tokens as f64 / elapsed,
             loop_detected,
             duration_ms: (elapsed * 1000.0).round() as u64,
+            peak_ram_mb,
         })
     }
+}
+
+/// Пиковый RSS процесса по /proc/<pid>/status (VmHWM), в мегабайтах.
+fn read_process_peak_ram_mb(pid: u32) -> Option<f64> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    let line = status.lines().find(|l| l.starts_with("VmHWM:"))?;
+    let kb: f64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(kb / 1024.0)
 }
 
 /// Детектор зацикливания генерации.

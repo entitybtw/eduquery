@@ -12,8 +12,8 @@
 //! не только по тестам, но и по реальному использованию.
 
 use axum::{
-    extract::{Path, State},
-    http::StatusCode,
+    extract::{Path, Query, State},
+    http::{header, HeaderMap, HeaderValue, StatusCode},
     response::{IntoResponse, Response},
     Json,
 };
@@ -21,6 +21,7 @@ use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashSet};
+use std::path::Path as FsPath;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 
@@ -83,6 +84,18 @@ pub struct StartBenchReq {
     example_answer: Option<String>,
     #[serde(default)]
     params: Option<Value>,
+    /// Сколько всего прогонов на модель (1–5). При >1 первый прогон —
+    /// прогрев, метрики считаются медианой прогретых.
+    #[serde(default = "default_repeats")]
+    repeats: u32,
+    /// Эталонные факты для оценки качества ответа. Варианты одного факта
+    /// разделяются `|`, факт засчитывается при наличии любого варианта.
+    #[serde(default)]
+    reference_facts: Vec<String>,
+}
+
+fn default_repeats() -> u32 {
+    1
 }
 
 /// Запустить сравнение. Возвращает id запуска; сама генерация идёт в фоне.
@@ -103,6 +116,23 @@ pub async fn start_benchmark(
         "custom" | "" => "custom",
         other => return bench_err(format!("неизвестный режим: {other}"), StatusCode::BAD_REQUEST),
     };
+    let repeats = req.repeats.clamp(1, 5);
+    let mut reference_facts: Vec<String> = Vec::new();
+    for raw in req.reference_facts.iter() {
+        let fact = raw.trim();
+        if fact.is_empty() {
+            continue;
+        }
+        if fact.chars().count() > 500 {
+            return bench_err("эталонный факт длиннее 500 символов", StatusCode::BAD_REQUEST);
+        }
+        reference_facts.push(fact.chars().take(500).collect());
+        if reference_facts.len() >= 200 {
+            break;
+        }
+    }
+    let reference_facts_json =
+        serde_json::to_string(&reference_facts).unwrap_or_else(|_| "[]".into());
 
     // Модели: только установленные файлы, без дублей.
     let mut models: Vec<(String, String, std::path::PathBuf)> = Vec::new();
@@ -223,8 +253,9 @@ pub async fn start_benchmark(
         let conn = state.db.conn();
         if let Err(e) = conn.execute(
             "INSERT INTO benchmark_runs(mode, title, prompt, student_id, system_prompt,
-                                        example_input, example_answer, params_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                                        example_input, example_answer, params_json,
+                                        repeats, reference_facts)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             rusqlite::params![
                 mode,
                 title,
@@ -233,7 +264,9 @@ pub async fn start_benchmark(
                 system,
                 example_input,
                 example_answer,
-                params_json
+                params_json,
+                repeats as i64,
+                reference_facts_json
             ],
         ) {
             return bench_err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR);
@@ -271,10 +304,153 @@ pub async fn start_benchmark(
 
     let state2 = state.clone();
     tokio::spawn(async move {
-        run_benchmark(state2, run_id, models, messages, params, doc).await;
+        run_benchmark(state2, run_id, models, messages, params, doc, repeats, reference_facts)
+            .await;
     });
 
     Json(json!({"status": "started", "id": run_id})).into_response()
+}
+
+struct Measured {
+    answer: String,
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    tokens_per_sec: f64,
+    duration_ms: u64,
+    first_duration_ms: u64,
+    runs_count: i64,
+    loop_detected: bool,
+    peak_ram_mb: f64,
+}
+
+fn median(mut values: Vec<f64>) -> f64 {
+    if values.is_empty() {
+        return 0.0;
+    }
+    values.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let n = values.len();
+    if n % 2 == 1 {
+        values[n / 2]
+    } else {
+        (values[n / 2 - 1] + values[n / 2]) / 2.0
+    }
+}
+
+/// Нормализовать текст для сравнения фактов: нижний регистр, `ё` → `е`,
+/// любые разделители/пунктуация схлопываются в один пробел.
+fn normalize_fact_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut prev_space = true;
+    for ch in s.chars().flat_map(|c| c.to_lowercase()) {
+        let ch = if ch == 'ё' { 'е' } else { ch };
+        if ch.is_alphanumeric() {
+            out.push(ch);
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Посчитать, сколько эталонных фактов подтверждено ответом.
+/// Возвращает `(совпало, всего, процент)`, либо `None`, если фактов нет.
+fn score_facts(answer: &str, facts: &[String]) -> Option<(i64, i64, f64)> {
+    if facts.is_empty() {
+        return None;
+    }
+    let hay = format!(" {} ", normalize_fact_text(answer));
+    let mut matched = 0i64;
+    for fact in facts {
+        let found = fact.split('|').any(|variant| {
+            let needle = normalize_fact_text(variant);
+            !needle.is_empty() && hay.contains(&format!(" {needle} "))
+        });
+        if found {
+            matched += 1;
+        }
+    }
+    let total = facts.len() as i64;
+    let pct = ((matched as f64 / total as f64) * 1000.0).round() / 10.0;
+    Some((matched, total, pct))
+}
+
+fn parse_facts_json(raw: &str) -> Vec<String> {
+    serde_json::from_str::<Vec<String>>(raw).unwrap_or_default()
+}
+
+fn model_file_info(path: &FsPath) -> (String, i64) {
+    let quant = crate::models::gguf_quantization(path).unwrap_or_default();
+    let size = std::fs::metadata(path).map(|m| m.len() as i64).unwrap_or(0);
+    (quant, size)
+}
+
+/// Выполнить генерацию модели `repeats` раз. При `repeats > 1` первый прогон
+/// считается прогревом, а метрики — медианой прогретых прогонов. Каждый вызов
+/// пишет строку в `usage_metrics` (`source="benchmark"`).
+async fn generate_measured(
+    state: &AppState,
+    model_id: &str,
+    path: &FsPath,
+    messages: &[ChatMessage],
+    params: &GenParams,
+    repeats: u32,
+    doc: Option<&CharacteristicDoc>,
+) -> Result<Measured, String> {
+    let total = repeats.clamp(1, 5) as usize;
+    let mut measured = Vec::new();
+    let mut first_duration_ms = 0u64;
+    let mut peak_ram_mb = 0.0f64;
+    let mut loop_detected = false;
+
+    for i in 0..total {
+        match state.engine.generate(path, messages, params).await {
+            Ok(mut out) => {
+                if let Some(doc) = doc {
+                    out.text = doc.assemble(&out.text);
+                }
+                record_usage(&state.db, model_id, "benchmark", &out);
+                if i == 0 {
+                    first_duration_ms = out.duration_ms;
+                }
+                if let Some(p) = out.peak_ram_mb {
+                    if p > peak_ram_mb {
+                        peak_ram_mb = p;
+                    }
+                }
+                loop_detected |= out.loop_detected;
+                if repeats <= 1 || i > 0 {
+                    measured.push(out);
+                }
+            }
+            Err(e) => {
+                let msg = format!("{e:#}");
+                record_usage_error(&state.db, model_id, "benchmark", &msg);
+                return Err(msg);
+            }
+        }
+    }
+
+    let runs_count = measured.len().max(1) as i64;
+    let duration_ms = median(measured.iter().map(|o| o.duration_ms as f64).collect()).round() as u64;
+    let tokens_per_sec = median(measured.iter().map(|o| o.tokens_per_sec).collect());
+    let prompt_tokens = median(measured.iter().map(|o| o.prompt_tokens as f64).collect()).round() as usize;
+    let completion_tokens =
+        median(measured.iter().map(|o| o.completion_tokens as f64).collect()).round() as usize;
+    let answer = measured.last().map(|o| o.text.clone()).unwrap_or_default();
+
+    Ok(Measured {
+        answer,
+        prompt_tokens,
+        completion_tokens,
+        tokens_per_sec,
+        duration_ms,
+        first_duration_ms,
+        runs_count,
+        loop_detected,
+        peak_ram_mb: (peak_ram_mb * 10.0).round() / 10.0,
+    })
 }
 
 async fn run_benchmark(
@@ -284,6 +460,8 @@ async fn run_benchmark(
     messages: Vec<ChatMessage>,
     params: GenParams,
     doc: Option<CharacteristicDoc>,
+    repeats: u32,
+    reference_facts: Vec<String>,
 ) {
     // Если задача паникует или её прервут, флаг «выполняется» нельзя оставлять
     // навсегда: иначе новые запуски будут получать 409 до перезапуска сервера.
@@ -326,35 +504,64 @@ async fn run_benchmark(
             )
             .ok();
 
-        match state.engine.generate(&path, &messages, &params).await {
-            Ok(mut out) => {
-                if let Some(doc) = &doc {
-                    out.text = doc.assemble(&out.text);
-                }
-                record_usage(&state.db, &id, "benchmark", &out);
+        match generate_measured(
+            &state,
+            &id,
+            &path,
+            &messages,
+            &params,
+            repeats,
+            doc.as_ref(),
+        )
+        .await
+        {
+            Ok(out) => {
+                let (quantization, model_size_bytes) = model_file_info(&path);
+                let scoring = score_facts(&out.answer, &reference_facts);
+                let (matched, total, quality) = match scoring {
+                    Some((m, t, q)) => (m, t, Some(q)),
+                    None => (0, 0, None),
+                };
                 if let Some(rid) = result_id {
                     let _ = state.db.conn().execute(
-                        "UPDATE benchmark_results SET status = 'ok', answer = ?1,
+                        "UPDATE benchmark_results SET status = 'ok', error = '', answer = ?1,
                             prompt_tokens = ?2, completion_tokens = ?3, tokens_per_sec = ?4,
-                            duration_ms = ?5, loop_detected = ?6, updated_at = datetime('now')
-                         WHERE id = ?7",
+                            duration_ms = ?5, loop_detected = ?6,
+                            runs_count = ?7, first_duration_ms = ?8, peak_ram_mb = ?9,
+                            quality_pct = ?10, matched_facts = ?11, total_facts = ?12,
+                            quantization = ?13, model_size_bytes = ?14,
+                            updated_at = datetime('now')
+                         WHERE id = ?15",
                         rusqlite::params![
-                            out.text,
+                            out.answer,
                             out.prompt_tokens as i64,
                             out.completion_tokens as i64,
                             out.tokens_per_sec,
                             out.duration_ms as i64,
                             out.loop_detected as i64,
+                            out.runs_count,
+                            out.first_duration_ms as i64,
+                            out.peak_ram_mb,
+                            quality,
+                            matched,
+                            total,
+                            quantization,
+                            model_size_bytes,
                             rid
                         ],
                     );
                 }
-                tracing::info!("бенчмарк #{run_id}: {name} — {} ток/с", out.tokens_per_sec.round());
+                tracing::info!(
+                    "бенчмарк #{run_id}: {name} — {} ток/с, {} с, качество {}",
+                    out.tokens_per_sec.round(),
+                    out.duration_ms as f64 / 1000.0,
+                    scoring
+                        .map(|(m, t, q)| format!("{m}/{t} ({q:.1}%)"))
+                        .unwrap_or_else(|| "не задано".into())
+                );
             }
-            Err(e) => {
+            Err(msg) => {
                 errors += 1;
-                let msg = format!("{e:#}");
-                record_usage_error(&state.db, &id, "benchmark", &msg);
                 if let Some(rid) = result_id {
                     let _ = state.db.conn().execute(
                         "UPDATE benchmark_results SET status = 'error', error = ?1,
@@ -730,7 +937,10 @@ pub async fn list_benchmarks(State(state): State<Arc<AppState>>) -> Response {
                     (SELECT COUNT(*) FROM benchmark_results x WHERE x.run_id = r.id AND x.status = 'error'),
                     (SELECT AVG(NULLIF(x.rating, 0)) FROM benchmark_results x WHERE x.run_id = r.id),
                     (SELECT AVG(NULLIF(x.tokens_per_sec, 0)) FROM benchmark_results x WHERE x.run_id = r.id AND x.status = 'ok'),
-                    (SELECT SUM(x.completion_tokens) FROM benchmark_results x WHERE x.run_id = r.id)
+                    (SELECT SUM(x.completion_tokens) FROM benchmark_results x WHERE x.run_id = r.id),
+                    r.repeats,
+                    (SELECT AVG(x.quality_pct) FROM benchmark_results x
+                      WHERE x.run_id = r.id AND x.quality_pct IS NOT NULL)
              FROM benchmark_runs r ORDER BY r.id DESC LIMIT 100",
         ) {
             Ok(s) => s,
@@ -753,6 +963,8 @@ pub async fn list_benchmarks(State(state): State<Arc<AppState>>) -> Response {
                 "avg_rating": r.get::<_, Option<f64>>(10)?,
                 "avg_tps": r.get::<_, Option<f64>>(11)?,
                 "tokens": r.get::<_, Option<i64>>(12)?,
+                "repeats": r.get::<_, i64>(13)?,
+                "avg_quality": r.get::<_, Option<f64>>(14)?,
             }))
         });
         match it {
@@ -810,19 +1022,21 @@ pub async fn list_benchmarks(State(state): State<Arc<AppState>>) -> Response {
     .into_response()
 }
 
-/// Один запуск со всеми ответами.
-pub async fn get_benchmark(
-    State(state): State<Arc<AppState>>,
-    Path(id): Path<i64>,
-) -> Response {
-    let conn = state.db.conn();
-    let run = match conn
+/// Один запуск со всеми ответами (общий загрузчик для API и отчётов).
+fn load_run_and_results(
+    conn: &rusqlite::Connection,
+    id: i64,
+) -> rusqlite::Result<Option<(Value, Vec<Value>)>> {
+    let run = conn
         .query_row(
             "SELECT id, created_at, finished_at, status, mode, title, prompt, student_id,
-                    system_prompt, example_input, example_answer, params_json, error
+                    system_prompt, example_input, example_answer, params_json, error,
+                    repeats, reference_facts
              FROM benchmark_runs WHERE id = ?1",
             rusqlite::params![id],
             |r| {
+                let raw_facts = r.get::<_, String>(14)?;
+                let facts: Vec<String> = serde_json::from_str(&raw_facts).unwrap_or_default();
                 Ok(json!({
                     "id": r.get::<_, i64>(0)?,
                     "created_at": r.get::<_, String>(1)?,
@@ -837,31 +1051,26 @@ pub async fn get_benchmark(
                     "example_answer": r.get::<_, String>(10)?,
                     "params_json": r.get::<_, String>(11)?,
                     "error": r.get::<_, String>(12)?,
+                    "repeats": r.get::<_, i64>(13)?,
+                    "reference_facts": facts,
                 }))
             },
         )
-        .optional()
-    {
-        Ok(Some(v)) => v,
-        Ok(None) => return bench_err("запуск не найден", StatusCode::NOT_FOUND),
-        Err(e) => {
-            return bench_err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR)
-        }
+        .optional()?;
+    let Some(run) = run else {
+        return Ok(None);
     };
 
-    let results: Vec<serde_json::Value> = {
-        let mut stmt = match conn.prepare(
-            "SELECT id, model_id, model_name, status, error, answer, prompt_tokens,
-                    completion_tokens, tokens_per_sec, duration_ms, loop_detected, rating,
-                    created_at, regenerations, updated_at
-             FROM benchmark_results WHERE run_id = ?1 ORDER BY id",
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                return bench_err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR)
-            }
-        };
-        let it = stmt.query_map(rusqlite::params![id], |r| {
+    let mut stmt = conn.prepare(
+        "SELECT id, model_id, model_name, status, error, answer, prompt_tokens,
+                completion_tokens, tokens_per_sec, duration_ms, loop_detected, rating,
+                created_at, regenerations, updated_at, runs_count, first_duration_ms,
+                peak_ram_mb, quality_pct, matched_facts, total_facts, quantization,
+                model_size_bytes
+         FROM benchmark_results WHERE run_id = ?1 ORDER BY id",
+    )?;
+    let results = stmt
+        .query_map(rusqlite::params![id], |r| {
             Ok(json!({
                 "id": r.get::<_, i64>(0)?,
                 "model_id": r.get::<_, String>(1)?,
@@ -878,17 +1087,32 @@ pub async fn get_benchmark(
                 "created_at": r.get::<_, String>(12)?,
                 "regenerations": r.get::<_, i64>(13)?,
                 "updated_at": r.get::<_, String>(14)?,
+                "runs_count": r.get::<_, i64>(15)?,
+                "first_duration_ms": r.get::<_, i64>(16)?,
+                "peak_ram_mb": r.get::<_, f64>(17)?,
+                "quality_pct": r.get::<_, Option<f64>>(18)?,
+                "matched_facts": r.get::<_, i64>(19)?,
+                "total_facts": r.get::<_, i64>(20)?,
+                "quantization": r.get::<_, String>(21)?,
+                "model_size_bytes": r.get::<_, i64>(22)?,
             }))
-        });
-        match it {
-            Ok(rows) => rows.filter_map(|x| x.ok()).collect(),
-            Err(e) => {
-                return bench_err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR)
-            }
-        }
-    };
+        })?
+        .filter_map(|x| x.ok())
+        .collect();
+    Ok(Some((run, results)))
+}
 
-    Json(json!({"run": run, "results": results})).into_response()
+/// Один запуск со всеми ответами.
+pub async fn get_benchmark(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<i64>,
+) -> Response {
+    let conn = state.db.conn();
+    match load_run_and_results(&conn, id) {
+        Ok(Some((run, results))) => Json(json!({"run": run, "results": results})).into_response(),
+        Ok(None) => bench_err("запуск не найден", StatusCode::NOT_FOUND),
+        Err(e) => bench_err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
+    }
 }
 
 // ─────────────────────────────── действия ───────────────────────────────
@@ -980,12 +1204,27 @@ pub async fn regenerate_result(
     State(state): State<Arc<AppState>>,
     Path(id): Path<i64>,
 ) -> Response {
-    let row: Option<(i64, String, String, String, String, String, String, String, String, String)> = {
+    type RegenRow = (
+        i64,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        i64,
+        String,
+    );
+    let row: Option<RegenRow> = {
         let conn = state.db.conn();
         match conn
             .query_row(
                 "SELECT x.run_id, x.model_id, x.model_name, x.status, r.prompt, r.system_prompt,
-                        r.example_input, r.example_answer, r.params_json, r.mode
+                        r.example_input, r.example_answer, r.params_json, r.mode,
+                        r.repeats, r.reference_facts
                  FROM benchmark_results x JOIN benchmark_runs r ON r.id = x.run_id
                  WHERE x.id = ?1",
                 rusqlite::params![id],
@@ -1001,6 +1240,8 @@ pub async fn regenerate_result(
                         r.get(7)?,
                         r.get(8)?,
                         r.get(9)?,
+                        r.get(10)?,
+                        r.get(11)?,
                     ))
                 },
             )
@@ -1010,9 +1251,25 @@ pub async fn regenerate_result(
             Err(e) => return bench_err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
         }
     };
-    let Some((run_id, model_id, model_name, status, prompt, system, mut ex_in, mut ex_out, params_json, mode)) = row else {
+    let Some((
+        run_id,
+        model_id,
+        model_name,
+        status,
+        prompt,
+        system,
+        mut ex_in,
+        mut ex_out,
+        params_json,
+        mode,
+        repeats,
+        reference_facts_json,
+    )) = row
+    else {
         return bench_err("результат не найден", StatusCode::NOT_FOUND);
     };
+    let repeats = repeats.clamp(1, 5) as u32;
+    let reference_facts = parse_facts_json(&reference_facts_json);
     if mode == "characteristic" {
         ex_in.clear();
         ex_out.clear();
@@ -1087,6 +1344,8 @@ pub async fn regenerate_result(
         "UPDATE benchmark_results SET status = 'running', error = '', answer = '',
                 prompt_tokens = 0, completion_tokens = 0, tokens_per_sec = 0, duration_ms = 0,
                 loop_detected = 0, rating = 0, regenerations = regenerations + 1,
+                runs_count = 0, first_duration_ms = 0, peak_ram_mb = 0, quality_pct = NULL,
+                matched_facts = 0, total_facts = 0, quantization = '', model_size_bytes = 0,
                 updated_at = datetime('now')
          WHERE id = ?1",
         rusqlite::params![id],
@@ -1096,7 +1355,19 @@ pub async fn regenerate_result(
     }
     let state2 = state.clone();
     tokio::spawn(async move {
-        run_regeneration(state2, id, model_id, model_name, path, messages, params, doc).await;
+        run_regeneration(
+            state2,
+            id,
+            model_id,
+            model_name,
+            path,
+            messages,
+            params,
+            doc,
+            repeats,
+            reference_facts,
+        )
+        .await;
     });
     Json(json!({"status": "started", "result_id": id, "run_id": run_id})).into_response()
 }
@@ -1110,6 +1381,8 @@ async fn run_regeneration(
     messages: Vec<ChatMessage>,
     params: GenParams,
     doc: Option<CharacteristicDoc>,
+    repeats: u32,
+    reference_facts: Vec<String>,
 ) {
     struct Guard {
         state: Arc<AppState>,
@@ -1128,24 +1401,47 @@ async fn run_regeneration(
     }
     let _guard = Guard { state: state.clone(), result_id };
 
-    match state.engine.generate(&path, &messages, &params).await {
-        Ok(mut out) => {
-            if let Some(doc) = &doc {
-                out.text = doc.assemble(&out.text);
-            }
-            record_usage(&state.db, &model_id, "benchmark", &out);
+    match generate_measured(
+        &state,
+        &model_id,
+        &path,
+        &messages,
+        &params,
+        repeats,
+        doc.as_ref(),
+    )
+    .await
+    {
+        Ok(out) => {
+            let (quantization, model_size_bytes) = model_file_info(&path);
+            let scoring = score_facts(&out.answer, &reference_facts);
+            let (matched, total, quality) = match scoring {
+                Some((m, t, q)) => (m, t, Some(q)),
+                None => (0, 0, None),
+            };
             let _ = state.db.conn().execute(
-                "UPDATE benchmark_results SET status = 'ok', answer = ?1, error = '',
+                "UPDATE benchmark_results SET status = 'ok', error = '', answer = ?1,
                     prompt_tokens = ?2, completion_tokens = ?3, tokens_per_sec = ?4,
-                    duration_ms = ?5, loop_detected = ?6, updated_at = datetime('now')
-                 WHERE id = ?7",
+                    duration_ms = ?5, loop_detected = ?6, runs_count = ?7,
+                    first_duration_ms = ?8, peak_ram_mb = ?9, quality_pct = ?10,
+                    matched_facts = ?11, total_facts = ?12, quantization = ?13,
+                    model_size_bytes = ?14, updated_at = datetime('now')
+                 WHERE id = ?15",
                 rusqlite::params![
-                    out.text,
+                    out.answer,
                     out.prompt_tokens as i64,
                     out.completion_tokens as i64,
                     out.tokens_per_sec,
                     out.duration_ms as i64,
                     out.loop_detected as i64,
+                    out.runs_count,
+                    out.first_duration_ms as i64,
+                    out.peak_ram_mb,
+                    quality,
+                    matched,
+                    total,
+                    quantization,
+                    model_size_bytes,
                     result_id
                 ],
             );
@@ -1154,9 +1450,7 @@ async fn run_regeneration(
                 out.tokens_per_sec.round()
             );
         }
-        Err(e) => {
-            let msg = format!("{e:#}");
-            record_usage_error(&state.db, &model_id, "benchmark", &msg);
+        Err(msg) => {
             let _ = state.db.conn().execute(
                 "UPDATE benchmark_results SET status = 'error', error = ?1,
                     updated_at = datetime('now') WHERE id = ?2",
@@ -1173,7 +1467,9 @@ pub async fn export_benchmarks(State(state): State<Arc<AppState>>) -> Response {
     let mut stmt = match conn.prepare(
         "SELECT r.id, r.created_at, r.mode, r.title, r.status, x.model_name, x.status,
                 x.rating, x.prompt_tokens, x.completion_tokens, x.tokens_per_sec,
-                x.duration_ms, x.loop_detected, x.error, x.answer
+                x.duration_ms, x.loop_detected, x.error, x.answer, r.repeats,
+                x.runs_count, x.first_duration_ms, x.peak_ram_mb, x.quality_pct,
+                x.matched_facts, x.total_facts, x.quantization, x.model_size_bytes
          FROM benchmark_runs r JOIN benchmark_results x ON x.run_id = r.id
          ORDER BY r.id DESC, x.id",
     ) {
@@ -1197,6 +1493,17 @@ pub async fn export_benchmarks(State(state): State<Arc<AppState>>) -> Response {
             if r.get::<_, i64>(12)? != 0 { "да".to_string() } else { "нет".to_string() },
             r.get::<_, String>(13)?,
             r.get::<_, String>(14)?,
+            r.get::<_, i64>(15)?.to_string(),
+            r.get::<_, i64>(16)?.to_string(),
+            r.get::<_, i64>(17)?.to_string(),
+            format!("{:.1}", r.get::<_, f64>(18)?),
+            r.get::<_, Option<f64>>(19)?
+                .map(|v| format!("{v:.1}"))
+                .unwrap_or_default(),
+            r.get::<_, i64>(20)?.to_string(),
+            r.get::<_, i64>(21)?.to_string(),
+            r.get::<_, String>(22)?,
+            r.get::<_, i64>(23)?.to_string(),
         ])
     });
     let mut rows = vec![vec![
@@ -1215,10 +1522,344 @@ pub async fn export_benchmarks(State(state): State<Arc<AppState>>) -> Response {
         "Зацикливание".into(),
         "Ошибка".into(),
         "Ответ".into(),
+        "Прогонов в запуске".into(),
+        "Замеров".into(),
+        "Первый прогон, мс".into(),
+        "Пик RAM, МБ".into(),
+        "Качество, %".into(),
+        "Совпало фактов".into(),
+        "Всего фактов".into(),
+        "Квантизация".into(),
+        "Размер модели, байт".into(),
     ]];
     match mapped {
         Ok(it) => rows.extend(it.filter_map(|r| r.ok())),
         Err(e) => return bench_err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
     }
     crate::admin_api::csv_response("бенчмарки", rows)
+}
+
+
+// ─────────────────────────────── отчёт для замеров ───────────────────────────────
+
+#[derive(Deserialize)]
+pub struct ReportQuery {
+    #[serde(default)]
+    run_id: Option<i64>,
+    #[serde(default)]
+    format: Option<String>,
+}
+
+fn fmt_md_num(v: &Value, digits: usize) -> String {
+    match v.as_f64() {
+        Some(x) => format!("{:.*}", digits, x),
+        None => "—".into(),
+    }
+}
+
+fn render_report_markdown(
+    run: &Value,
+    results: &[Value],
+    system: &Value,
+    generated_at: &str,
+) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+
+    let _ = writeln!(out, "# Отчёт бенчмарка #{}", run["id"]);
+    let _ = writeln!(out);
+    let _ = writeln!(out, "- Сформирован: {generated_at}");
+    let _ = writeln!(out, "- Название: {}", run["title"].as_str().unwrap_or(""));
+    let _ = writeln!(out, "- Режим: {}", run["mode"].as_str().unwrap_or(""));
+    let _ = writeln!(out, "- Статус: {}", run["status"].as_str().unwrap_or(""));
+    let _ = writeln!(
+        out,
+        "- Начат: {}; завершён: {}",
+        run["created_at"].as_str().unwrap_or("—"),
+        run["finished_at"].as_str().unwrap_or("—")
+    );
+    let repeats = run["repeats"].as_i64().unwrap_or(1);
+    let _ = writeln!(
+        out,
+        "- Прогонов на модель: {repeats}{}",
+        if repeats > 1 {
+            " (первый прогон — прогрев, метрики — медиана прогретых)"
+        } else {
+            ""
+        }
+    );
+    if let Some(err) = run["error"].as_str().filter(|s| !s.is_empty()) {
+        let _ = writeln!(out, "- Ошибка запуска: {err}");
+    }
+    if let Some(params) = run["params_json"]
+        .as_str()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+    {
+        let _ = writeln!(
+            out,
+            "- Параметры: n_ctx={}, n_threads={}, temperature={}, top_p={}, max_tokens={}",
+            params["n_ctx"], params["n_threads"], params["temperature"], params["top_p"],
+            params["max_tokens"]
+        );
+    }
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "## Оборудование и окружение");
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "- Приложение: eduquery {}",
+        system["app_version"].as_str().unwrap_or("?")
+    );
+    let cpu_cores = system["cpu_cores"]
+        .as_u64()
+        .map(|v| format!("{v} ядер"))
+        .unwrap_or_else(|| "ядра не определены".into());
+    let cpu_threads = system["cpu_threads"]
+        .as_u64()
+        .map(|v| format!("{v} потоков"))
+        .unwrap_or_else(|| "потоки не определены".into());
+    let _ = writeln!(
+        out,
+        "- ОС: {} (ядро {}, {})",
+        system["os"].as_str().unwrap_or("?"),
+        system["kernel"].as_str().unwrap_or("?"),
+        system["arch"].as_str().unwrap_or("?")
+    );
+    let _ = writeln!(
+        out,
+        "- Процессор: {} — {cpu_cores} / {cpu_threads}",
+        system["cpu_model"].as_str().unwrap_or("?")
+    );
+    let _ = writeln!(
+        out,
+        "- Оперативная память: {} МБ (свободно {} МБ)",
+        fmt_md_num(&system["ram_total_mb"], 1),
+        fmt_md_num(&system["ram_available_mb"], 1)
+    );
+    let gpus = system["gpus"].as_array().cloned().unwrap_or_default();
+    if gpus.is_empty() {
+        let _ = writeln!(out, "- GPU: не используется / не обнаружено");
+    } else {
+        let names: Vec<String> = gpus
+            .iter()
+            .map(|g| {
+                format!(
+                    "{} ({} МБ, драйвер {})",
+                    g["name"].as_str().unwrap_or("?"),
+                    fmt_md_num(&g["memory_mb"], 0),
+                    g["driver"].as_str().unwrap_or("?")
+                )
+            })
+            .collect();
+        let _ = writeln!(out, "- GPU: {}", names.join("; "));
+    }
+    let _ = writeln!(
+        out,
+        "- Объём моделей на диске: {} МБ; движок: {} МБ; RSS сервера: {} МБ",
+        fmt_md_num(&json!(system["models_total_bytes"].as_u64().unwrap_or(0) as f64 / 1048576.0), 1),
+        fmt_md_num(&json!(system["engine_total_bytes"].as_u64().unwrap_or(0) as f64 / 1048576.0), 1),
+        fmt_md_num(&system["process_rss_mb"], 1)
+    );
+
+    let models = system["models"].as_array().cloned().unwrap_or_default();
+    if !models.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "### Установленные модели");
+        let _ = writeln!(out);
+        let _ = writeln!(out, "| Модель | Квантизация | Размер, МБ | Проектор |");
+        let _ = writeln!(out, "|---|---|---:|---|");
+        for m in &models {
+            let size_mb = m["size_bytes"].as_u64().unwrap_or(0) as f64 / 1048576.0;
+            let _ = writeln!(
+                out,
+                "| {} (`{}`) | {} | {:.1} | {} |",
+                m["name"].as_str().unwrap_or(""),
+                m["id"].as_str().unwrap_or(""),
+                m["quantization"].as_str().unwrap_or("—"),
+                size_mb,
+                if m["has_mmproj"].as_bool().unwrap_or(false) { "есть" } else { "нет" }
+            );
+        }
+    }
+
+    let facts = run["reference_facts"].as_array().cloned().unwrap_or_default();
+    if !facts.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "## Эталонные факты");
+        let _ = writeln!(out);
+        for (i, f) in facts.iter().enumerate() {
+            let _ = writeln!(out, "{}. {}", i + 1, f.as_str().unwrap_or(""));
+        }
+    }
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "## Результаты");
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "| Модель | Квантизация | Размер, МБ | Статус | Замеров | Время, с | Первый прогон, с | Ток/с | Токены | Пик RAM, МБ | Качество, % | Факты | Оценка |"
+    );
+    let _ = writeln!(
+        out,
+        "|---|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---|---:|"
+    );
+    for r in results {
+        let size_mb = r["model_size_bytes"].as_u64().unwrap_or(0) as f64 / 1048576.0;
+        let duration = r["duration_ms"].as_f64().unwrap_or(0.0) / 1000.0;
+        let first = r["first_duration_ms"].as_f64().unwrap_or(0.0) / 1000.0;
+        let quality = match r["quality_pct"].as_f64() {
+            Some(v) => format!("{v:.1}"),
+            None => "—".into(),
+        };
+        let facts_cell = if r["total_facts"].as_i64().unwrap_or(0) > 0 {
+            format!("{}/{}", r["matched_facts"], r["total_facts"])
+        } else {
+            "—".into()
+        };
+        let rating = r["rating"].as_i64().unwrap_or(0);
+        let rating_cell = if rating > 0 {
+            format!("{rating}/5")
+        } else {
+            "—".into()
+        };
+        let _ = writeln!(
+            out,
+            "| {} (`{}`) | {} | {:.1} | {} | {} | {:.2} | {:.2} | {:.2} | {}/{} | {} | {} | {} | {} |",
+            r["model_name"].as_str().unwrap_or(""),
+            r["model_id"].as_str().unwrap_or(""),
+            r["quantization"].as_str().filter(|s| !s.is_empty()).unwrap_or("—"),
+            size_mb,
+            r["status"].as_str().unwrap_or(""),
+            r["runs_count"],
+            duration,
+            first,
+            r["tokens_per_sec"].as_f64().unwrap_or(0.0),
+            r["prompt_tokens"],
+            r["completion_tokens"],
+            fmt_md_num(&r["peak_ram_mb"], 1),
+            quality,
+            facts_cell,
+            rating_cell
+        );
+    }
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "## Ответы");
+    for r in results {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "### {} (`{}`)",
+            r["model_name"].as_str().unwrap_or(""),
+            r["model_id"].as_str().unwrap_or("")
+        );
+        if r["status"].as_str() != Some("ok") {
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "Статус: {}; ошибка: {}",
+                r["status"].as_str().unwrap_or(""),
+                r["error"].as_str().unwrap_or("")
+            );
+            continue;
+        }
+        let _ = writeln!(out);
+        let _ = writeln!(out, "~~~~text");
+        let _ = writeln!(out, "{}", r["answer"].as_str().unwrap_or(""));
+        let _ = writeln!(out, "~~~~");
+    }
+    out
+}
+
+/// `GET /api/v1/benchmarks/report?run_id=N&format=md|json` — отчёт для замеров:
+/// оборудование, установленные модели, метрики, качество и ответы.
+pub async fn report_benchmark(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<ReportQuery>,
+) -> Response {
+    let Some(run_id) = q.run_id else {
+        return bench_err("не выбран запуск (run_id)", StatusCode::BAD_REQUEST);
+    };
+    let format = q.format.unwrap_or_else(|| "md".into()).trim().to_lowercase();
+    if !matches!(format.as_str(), "md" | "markdown" | "json") {
+        return bench_err("формат отчёта: md или json", StatusCode::BAD_REQUEST);
+    }
+    let conn = state.db.conn();
+    let (run, results) = match load_run_and_results(&conn, run_id) {
+        Ok(Some(v)) => v,
+        Ok(None) => return bench_err("запуск не найден", StatusCode::NOT_FOUND),
+        Err(e) => return bench_err(format!("ошибка БД: {e}"), StatusCode::INTERNAL_SERVER_ERROR),
+    };
+    drop(conn);
+    let system = crate::sysinfo::collect(&state);
+    let generated_at = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+
+    if format == "json" {
+        let mut resp = Json(json!({
+            "generated_at": generated_at,
+            "run": run,
+            "results": results,
+            "system": system,
+        }))
+        .into_response();
+        let disp = format!("attachment; filename=\"benchmark-report-{run_id}.json\"");
+        if let Ok(v) = HeaderValue::from_str(&disp) {
+            resp.headers_mut().insert(header::CONTENT_DISPOSITION, v);
+        }
+        return resp;
+    }
+
+    let md = render_report_markdown(&run, &results, &system, &generated_at);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/markdown; charset=utf-8"),
+    );
+    let disp = format!("attachment; filename=\"benchmark-report-{run_id}.md\"");
+    if let Ok(v) = HeaderValue::from_str(&disp) {
+        headers.insert(header::CONTENT_DISPOSITION, v);
+    }
+    (headers, md).into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scores_reference_facts_with_variants_and_boundaries() {
+        let facts = vec![
+            "Иван Петров|Петров Иван".to_string(),
+            "1 место|первое место".to_string(),
+            "05.2026|мая 2026".to_string(),
+            "Ёлка".to_string(),
+        ];
+        let answer = "Грамота. Иванов Иван, ученик 7А класса, занял первое место в конкурсе «Ёлка» (05.2026).";
+        let (matched, total, pct) = score_facts(answer, &facts).unwrap();
+        // «Иван Петров» не должен ложно совпадать с «Иванов Иван»;
+        // «1 место» совпало через вариант «первое место», дата — через «05.2026»,
+        // «Ёлка» — без учёта регистра и с нормализацией ё→е.
+        assert_eq!(matched, 3);
+        assert_eq!(total, 4);
+        assert_eq!(pct, 75.0);
+    }
+
+    #[test]
+    fn scores_none_without_facts() {
+        assert!(score_facts("любой ответ", &[]).is_none());
+    }
+
+    #[test]
+    fn normalizes_punctuation_and_case() {
+        assert_eq!(normalize_fact_text("  Иван, ПЕТРОВ! "), "иван петров");
+        assert_eq!(normalize_fact_text("ёлка"), "елка");
+    }
+
+    #[test]
+    fn median_handles_even_and_odd() {
+        assert_eq!(median(vec![3.0, 1.0, 2.0]), 2.0);
+        assert_eq!(median(vec![4.0, 1.0, 3.0, 2.0]), 2.5);
+        assert_eq!(median(vec![]), 0.0);
+    }
 }

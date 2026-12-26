@@ -30,8 +30,8 @@ EDUQUERY_DATA_DIR/
 | `users` | логины, Argon2-хеши, роли, права, лимиты |
 | `usage_log` | запросы к ИИ для лимитов |
 | `sessions` | активные сессии |
-| `benchmark_runs` | запуски сравнений: режим, промпт, системная инструкция, примеры, параметры |
-| `benchmark_results` | ответы и метрики по каждой модели, ручная оценка, `regenerations`, `updated_at` |
+| `benchmark_runs` | запуски сравнений: режим, промпт, системная инструкция, примеры, параметры, `repeats`, `reference_facts` |
+| `benchmark_results` | ответы и метрики по каждой модели, ручная оценка, `regenerations`, `updated_at`, `runs_count`, `first_duration_ms`, `peak_ram_mb`, `quality_pct`, `matched_facts`, `total_facts`, `quantization`, `model_size_bytes` |
 | `usage_metrics` | журнал всех обращений к ИИ: модель, источник (`generate`, `student`, `compare`, `overview`, `ask`, `characteristic`, `benchmark`, `ocr_scan`; старые записи `ocr_compare` остаются в истории), токены, скорость, время, зацикливание, ошибки |
 
 ### Миграции
@@ -40,8 +40,10 @@ EDUQUERY_DATA_DIR/
 `Db::add_columns` (проверка `PRAGMA table_info` + `ALTER TABLE`). Так обновление образа не требует
 ручного вмешательства. Если колонка уже есть, миграция ничего не делает. Например,
 `students.school`, `ocr_scans.auto_applied`, `ocr_scans.last_model_id`,
-`ocr_model_results.used_vision`, `benchmark_results.regenerations` и
-`benchmark_results.updated_at` добавляются к существующим БД автоматически. Новая таблица
+`ocr_model_results.used_vision`, `benchmark_results.regenerations`,
+`benchmark_results.updated_at`, `benchmark_runs.repeats`, `benchmark_runs.reference_facts` и
+новые колонки метрик/качества `benchmark_results` добавляются к существующим БД автоматически.
+Новая таблица
 `student_groups` также создаётся при старте через `CREATE TABLE IF NOT EXISTS` — переносить
 данные вручную не нужно, существующие классы в `students.group_name` остаются на месте.
 
@@ -122,7 +124,8 @@ EDUQUERY_DATA_DIR/
   моделью, признаками `vision`/`автоприменение`, статусом и ссылкой на запись портфолио;
   фильтры `student_id`, `q`, `group`.
 - `ocr-images.zip` — фотографии документов одним архивом (ZIP без сжатия); те же фильтры.
-- `benchmarks.csv` — запуски и ответы моделей.
+- `benchmarks.csv` — запуски и ответы моделей, включая повторы, первый прогон, пик RAM,
+  качество, число найденных фактов, квантизацию и размер модели.
 
 CSV пишется в UTF-8 с BOM и разделителем `;`, чтобы Excel открывал файл без танцев.
 Документы и фотографии выгружаются раздельно: таблица не смешивается с архивом изображений.
