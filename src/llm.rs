@@ -282,6 +282,20 @@ pub struct Engine {
     active: Mutex<Option<PathBuf>>,
 }
 
+/// Каталог движка первым в `LD_LIBRARY_PATH`, но не затирает уже заданные
+/// пользователем/контейнером пути (например, смонтированные библиотеки Vulkan/CUDA).
+fn library_path_for(dir: &Path) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Ok(prev) = std::env::var("LD_LIBRARY_PATH") {
+        let prev = prev.trim();
+        if !prev.is_empty() {
+            parts.push(prev.to_string());
+        }
+    }
+    parts.push(dir.to_string_lossy().to_string());
+    parts.join(":")
+}
+
 impl Engine {
     pub fn new(default_params: GenParams, data_dir: PathBuf, allow_download: bool) -> Result<Arc<Self>> {
         let http = reqwest::Client::builder()
@@ -353,11 +367,35 @@ impl Engine {
         }
         let v = std::fs::read_to_string(self.engine_dir().join(".variant"))
             .unwrap_or_default();
-        if v.trim().is_empty() {
-            env_engine_variant()
-        } else {
-            normalize_engine_variant(v.trim())
+        if !v.trim().is_empty() {
+            return normalize_engine_variant(v.trim());
         }
+        // Старые установки без .variant: определяем сборку по библиотекам движка.
+        let dir = self.engine_dir();
+        for (lib, name) in [
+            ("libggml-vulkan.so", "vulkan"),
+            ("libggml-cuda.so", "cuda"),
+            ("libggml-hip.so", "rocm"),
+            ("libggml-sycl.so", "sycl"),
+            ("libggml-openvino.so", "openvino"),
+        ] {
+            if dir.join(lib).exists() {
+                return name.into();
+            }
+        }
+        if std::fs::read_dir(&dir)
+            .map(|it| {
+                it.flatten().any(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with("libggml-cpu")
+                })
+            })
+            .unwrap_or(false)
+        {
+            return "cpu".into();
+        }
+        env_engine_variant()
     }
 
     /// Устройства, которые видит установленный llama-server (для UI).
@@ -369,7 +407,7 @@ impl Engine {
         let mut cmd = std::process::Command::new(&bin);
         cmd.arg("--list-devices");
         if let Some(dir) = bin.parent() {
-            cmd.env("LD_LIBRARY_PATH", dir);
+            cmd.env("LD_LIBRARY_PATH", library_path_for(dir));
             cmd.current_dir(dir);
         }
         let output = match cmd.output() {
@@ -771,7 +809,8 @@ impl Engine {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null());
         if let Some(dir) = bin.parent() {
-            cmd.env("LD_LIBRARY_PATH", dir).current_dir(dir);
+            cmd.env("LD_LIBRARY_PATH", library_path_for(dir));
+            cmd.current_dir(dir);
         }
         if let Some(ref mp) = mmproj {
             cmd.arg("--mmproj").arg(mp);

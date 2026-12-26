@@ -31,7 +31,7 @@ FROM debian:bookworm-slim
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
         ca-certificates curl tzdata libgomp1 libstdc++6 libssl3 \
-        libvulkan1 libx11-6 libxext6 libxcb1 \
+        libvulkan1 libegl1 libx11-6 libxext6 libxcb1 \
         tesseract-ocr tesseract-ocr-rus tesseract-ocr-eng \
     && rm -rf /var/lib/apt/lists/*
 
